@@ -88,6 +88,8 @@ def main(argv=None) -> int:
     ap.add_argument("--colors", help="hex colours per source, comma separated (default UL palette)")
     ap.add_argument("--label", default="", help="free text stored in the bundle")
     ap.add_argument("--no-unwrap", action="store_true", help="keep positions as stored")
+    ap.add_argument("--render", default=None,
+                    help="default frames to render, start-end[:step] in bundle frames (all frames stay in the bundle)")
     ap.add_argument("--mace-head", default=None)
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args(argv)
@@ -104,7 +106,7 @@ def main(argv=None) -> int:
     sources = dict(load_source(s, frames, len(full), sel, args) for s in args.source)
     fcd.write_bundle(args.out, frames, sources, [int(i) for i in args.atoms.split(",")],
                      colors=args.colors.split(",") if args.colors else None, label=args.label,
-                     do_unwrap=not args.no_unwrap)
+                     do_unwrap=not args.no_unwrap, render_range=args.render)
     print(f"wrote {args.out}: {len(frames)} frames, sources {', '.join(sources)}")
     return 0
 

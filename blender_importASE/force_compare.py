@@ -204,13 +204,15 @@ def draw_structure(frames, name: str, resolution: int = 16, step: int = 1) -> bp
 
 # ── arrows ──────────────────────────────────────────────────────────────────────────────────────────────────
 def draw_arrows(bundle: dict, coll: bpy.types.Collection, tag: str, scale: float, mode: str, ref: int,
-                from_surface: bool = True, step: int = 1) -> int:
+                from_surface: bool = True, step: int = 1, gain: float = 1.0, exponent: float = 1.0) -> int:
     """Per selected atom and source an empty at the atom (location and rotation keyed, linear, quaternion sign
     continuous) with a shaft and a head (length keyed). The tail sits on the drawn atom sphere when
-    ``from_surface``; the length is |vector| x scale; arrows shorter than MIN_ARROW are hidden. In mode 'diff' the
-    reference is not drawn. Returns the number of arrows."""
+    ``from_surface``; the length is scale x |vector|^exponent (``gain`` magnifies each source's difference to
+    the reference in mode 'forces'); arrows shorter than MIN_ARROW are hidden. In mode 'diff' the reference is not
+    drawn. Returns the number of arrows."""
     from ase.data import covalent_radii
-    vec = fcd.arrow_vectors(bundle["forces"], bundle["atoms"], mode, ref)
+    vec = fcd.arrow_vectors(bundle["forces"], bundle["atoms"], mode, ref, gain if mode == "forces" else 1.0)
+    vec = fcd.scale_vectors(vec, scale, exponent)
     numbers = bundle["frames"][0].get_atomic_numbers()
     positions = np.array([f.positions for f in bundle["frames"]])
     frames = np.arange(len(bundle["frames"]), dtype=float) * step
@@ -222,7 +224,7 @@ def draw_arrows(bundle: dict, coll: bpy.types.Collection, tag: str, scale: float
             continue
         mat = _material(f"fc_{tag}_arrow_{src}", col, emissive=False)
         for k, atom in enumerate(bundle["atoms"]):
-            v = vec[s, :, k] * scale
+            v = vec[s, :, k]
             length = np.linalg.norm(v, axis=1)
             length = np.where(np.isfinite(length), length, 0.0)
             show = length >= MIN_ARROW
@@ -291,10 +293,18 @@ def _label(v: float, lo: float, hi: float) -> str:
     return f"{v:.0f}" if abs(hi - lo) >= 10 else f"{v:.3g}"
 
 
+def _lighter(hexcol: str, amount: float = 0.55) -> str:
+    h = hexcol.lstrip("#")
+    rgb = [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    return "#" + "".join(f"{round(c + (255 - c) * amount):02X}" for c in rgb)
+
+
 def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, tag: str, scene, rel, lo: float, hi: float,
-                      unit: str, step: int = 1) -> None:
+                      unit: str, step: int = 1, histogram: str = "off", bins: int = 30) -> None:
     """Panel, bar, tick labels, unit, and per source a row with swatch, name and a marker keyed per frame: at its
-    value inside the range, at the end pointing outwards when outside it, hidden when the energy is not finite."""
+    value inside the range, at the end pointing outwards when outside it, hidden when the energy is not finite.
+    ``histogram`` 'all' adds in each row a histogram of that source's energies over all frames, 'cumulative' one
+    over the frames up to the current frame (bars keyed per frame); both scaled to the source's final maximum."""
     pos = np.array([f.positions for f in bundle["frames"]])[:, bundle["atoms"]].reshape(-1, 3)
     cam = _scene_camera(scene, pos.mean(axis=0), float(np.ptp(pos, axis=0).max() or 5.0))
     depth = max(cam.data.clip_start * 1.5, 0.01)       # just past the near clip plane, in front of everything
@@ -342,6 +352,20 @@ def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, tag: str, scene,
         xs = np.array([bx0 + (t if t is not None else 0.0) * (bx1 - bx0) for t, _ in placed])
         visible = np.array([t is not None for t, _ in placed], dtype=float)
         write_keys(m, "location", 0, frames, xs)
+        if histogram != "off":
+            cum = fcd.histograms(rel[s:s + 1], lo, hi, bins, cumulative=True)[0]      # (n_frames, bins)
+            top = cum[-1].max() or 1.0
+            hmat = _material(f"fc_{tag}_hist_{src}", _lighter(col), emissive=True)
+            bw = (bx1 - bx0) / bins
+            base_y, full = y - 0.45 * row_h, 0.8 * row_h
+            for j in range(bins):
+                if cum[-1, j] == 0:
+                    continue
+                bar_j = _new_object(f"fc_{tag}_hist_{src}_{j:03d}", _panel_mesh(), coll, hmat, parent=cam)
+                bar_j.location = (bx0 + (j + 0.05) * bw, base_y, z - 0.002 * depth)   # behind the marker
+                bar_j.scale = (0.9 * bw, full * cum[-1, j] / top, 1.0)
+                if histogram == "cumulative":
+                    write_keys(bar_j, "scale", 1, frames, full * cum[:, j] / top, "CONSTANT")
         for i, ang in enumerate(zip(*[turn[side] for _, side in placed])):
             write_keys(m, "rotation_euler", i, frames, np.array(ang), "CONSTANT")
         for i, size_i in enumerate((0.012 * h, 0.012 * h, 0.022 * h)):
@@ -354,7 +378,8 @@ def _sources(coll) -> list:
 
 
 def prepare(coll: bpy.types.Collection, st) -> tuple:
-    """Everything that can fail, before anything is removed: (bundle, ref index, rel energies, lo, hi).
+    """Everything that can fail, before anything is removed: (bundle, ref index, rel energies, lo, hi, render
+    range).
     Raises ValueError with a message for the user."""
     path = coll.get("fc_bundle")
     if not path or not os.path.isfile(bpy.path.abspath(path)):
@@ -368,24 +393,31 @@ def prepare(coll: bpy.types.Collection, st) -> tuple:
     rel = fcd.relative_energies(bundle["energies"], st.energy_zero.lower(), st.ref_frame, ref, st.fixed_energy,
                                 st.unit)
     lo, hi = fcd.energy_range(rel, st.range_mode.lower(), st.range_min, st.range_max)
-    return bundle, ref, rel, lo, hi
+    rrange = fcd.parse_render_range(st.render_range, len(bundle["frames"]))
+    return bundle, ref, rel, lo, hi, rrange
 
 
 def build_overlay(context, coll: bpy.types.Collection) -> dict:
     """(Re)draw arrows and energy scale of one comparison with the scene's current settings; only the active
     comparison's scale is shown. Raises ValueError (nothing changed) when the settings do not fit the bundle."""
     st = context.scene.fc_settings
-    bundle, ref, rel, lo, hi = prepare(coll, st)
+    bundle, ref, rel, lo, hi, rrange = prepare(coll, st)
     for role in ("arrows", "scale"):
         for old in _children_with_role(coll, role):
             _remove_collection(old)
     tag = coll.get("fc_tag", coll.name)
     step = int(coll.get("fc_step", 1))
     arrows = _child_collection(coll, f"fc_arrows_{tag}", "arrows")
-    n = draw_arrows(bundle, arrows, tag, st.arrow_scale, st.mode.lower(), ref, st.from_surface, step)
+    diff = st.mode == "DIFF"
+    n = draw_arrows(bundle, arrows, tag, st.diff_scale if diff else st.arrow_scale, st.mode.lower(), ref,
+                    st.from_surface, step, st.gain, st.exponent)
     if st.show_scale:
         scale = _child_collection(coll, f"fc_scale_{tag}", "scale")
-        draw_energy_scale(bundle, scale, tag, context.scene, rel, lo, hi, st.unit, step)
+        draw_energy_scale(bundle, scale, tag, context.scene, rel, lo, hi, st.unit, step, st.histogram.lower(),
+                          st.hist_bins)
+    start, end, every = rrange
+    context.scene.frame_start, context.scene.frame_end = start * step, end * step
+    context.scene.frame_step = every * step
     for other in bpy.data.collections:                 # one scale on screen: the active comparison's
         if other.get(ROLE) == "scale":
             mine = other.name in {c.name for c in coll.children}
@@ -411,6 +443,14 @@ class FCSettings(bpy.types.PropertyGroup):
                                       description="The imported comparison the panel acts on")
     arrow_scale: bpy.props.FloatProperty(name="Arrow scale (A per eV/A)", default=2.0, min=0.0,
                                          description="Arrow length per force; arrows below 0.05 A are hidden")
+    diff_scale: bpy.props.FloatProperty(name="Difference scale (A per eV/A)", default=10.0, min=0.0,
+                                        description="Arrow length per force difference, used in Difference mode")
+    gain: bpy.props.FloatProperty(name="Difference gain", default=1.0, min=0.0,
+                                  description="Forces mode: each arrow = reference + gain x (source - reference); "
+                                              "1 shows the true forces, > 1 magnifies the disagreement")
+    exponent: bpy.props.FloatProperty(name="Length exponent", default=1.0, min=0.05, max=2.0,
+                                      description="Arrow length = scale x |F|^exponent; < 1 compresses long arrows "
+                                                  "so short ones stay visible (1 = linear)")
     from_surface: bpy.props.BoolProperty(name="Arrows from atom surface", default=True,
                                          description="Start arrows on the drawn atom sphere, not at its centre")
     mode: bpy.props.EnumProperty(name="Arrows", items=[
@@ -431,6 +471,16 @@ class FCSettings(bpy.types.PropertyGroup):
     range_min: bpy.props.FloatProperty(name="Min (display unit)", default=-50.0)
     range_max: bpy.props.FloatProperty(name="Max (display unit)", default=50.0)
     show_scale: bpy.props.BoolProperty(name="Energy scale", default=True)
+    histogram: bpy.props.EnumProperty(name="Histogram", items=[
+        ("OFF", "Off", "No histogram"),
+        ("ALL", "All frames", "Each source's energies over all frames, in its row"),
+        ("CUMULATIVE", "Up to current frame", "Each source's energies over the frames up to the current one")],
+        default="OFF")
+    hist_bins: bpy.props.IntProperty(name="Histogram bins", default=30, min=3, max=200)
+    render_range: bpy.props.StringProperty(name="Render frames (bundle)", default="",
+                                           description="start-end[:step] in bundle frames, e.g. 10-40:2; empty = all. "
+                                                       "Sets the scene's frame range and step; the timeline keeps "
+                                                       "every frame")
 
 
 class ImportForceComparison(bpy.types.Operator, ImportHelper):
@@ -469,11 +519,11 @@ class ImportForceComparison(bpy.types.Operator, ImportHelper):
             context.scene.collection.children.link(coll)
             context.view_layer.active_layer_collection = context.view_layer.layer_collection.children[coll.name]
             draw_structure(bundle["frames"], f"fc_structure_{name}", self.resolution, self.frame_step)
-            context.scene.frame_start = 0
-            context.scene.frame_end = (len(bundle["frames"]) - 1) * self.frame_step
             st.active = coll
             st.reference = meta["sources"][0]
             st.ref_frame = min(st.ref_frame, len(bundle["frames"]) - 1)
+            rr = meta["render_range"]
+            st.render_range = f"{rr[0]}-{rr[1]}:{rr[2]}" if rr else ""
             try:
                 info = build_overlay(context, coll)
             except ValueError as exc:
@@ -514,8 +564,9 @@ class VIEW3D_PT_force_comparison(bpy.types.Panel):
         lay.prop(st, "active")
         if st.active is not None:
             lay.label(text="Sources: " + ", ".join(_sources(st.active)))
-        for p in ("arrow_scale", "from_surface", "mode", "reference", "energy_zero", "ref_frame", "fixed_energy",
-                  "unit", "range_mode", "range_min", "range_max", "show_scale"):
+        for p in ("arrow_scale", "diff_scale", "gain", "exponent", "from_surface", "mode", "reference",
+                  "energy_zero", "ref_frame", "fixed_energy", "unit", "range_mode", "range_min", "range_max",
+                  "show_scale", "histogram", "hist_bins", "render_range"):
             lay.prop(st, p)
         lay.operator(ApplyForceComparison.bl_idname)
 

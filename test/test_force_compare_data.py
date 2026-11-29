@@ -240,3 +240,43 @@ def test_cli_index_applies_to_sources_and_checks_positions(tmp_path):
         fb.main(args[:-1] + [f"DFT=labels:{tmp_path / 'bad.extxyz'}"])
     with pytest.raises(SystemExit):
         fb.main(args + ["--source", f"DFT=labels:{tmp_path / 'labels.extxyz'}"])   # duplicate name
+
+
+def test_gain_exponent_and_scale():
+    f = np.zeros((2, 1, 1, 3))
+    f[0, 0, 0] = [1.0, 0, 0]
+    f[1, 0, 0] = [1.1, 0.2, 0]
+    g = fcd.arrow_vectors(f, [0], "forces", ref=0, gain=5.0)
+    np.testing.assert_allclose(g[0, 0, 0], [1.0, 0, 0])                 # reference unchanged
+    np.testing.assert_allclose(g[1, 0, 0], [1.5, 1.0, 0])               # 1 + 5 x 0.1, 0 + 5 x 0.2
+    v = np.array([[3.0, 4.0, 0.0], [0.0, 0.0, 0.0]])
+    w = fcd.scale_vectors(v, scale=2.0, exponent=0.5)
+    assert np.linalg.norm(w[0]) == pytest.approx(2.0 * 5.0 ** 0.5)
+    np.testing.assert_allclose(w[0] / np.linalg.norm(w[0]), [0.6, 0.8, 0.0])
+    np.testing.assert_allclose(w[1], 0.0)
+    np.testing.assert_allclose(fcd.scale_vectors(v, 3.0), 3.0 * v)
+
+
+def test_histograms():
+    rel = np.array([[0.0, 1.0, 9.9, 99.0, np.nan], [5.0, 5.0, 5.0, 5.0, 5.0]])
+    h = fcd.histograms(rel, 0.0, 10.0, bins=10)
+    assert h[0].sum() == 4 and h[0, 0] == 1 and h[0, 1] == 1 and h[0, 9] == 2   # 99 clipped into the last bin
+    assert h[1, 5] == 5
+    c = fcd.histograms(rel, 0.0, 10.0, bins=10, cumulative=True)
+    assert c.shape == (2, 5, 10)
+    np.testing.assert_allclose(c[:, -1], h)
+    assert c[0, 0].sum() == 1 and c[0, 2].sum() == 3
+
+
+def test_render_range(tmp_path):
+    assert fcd.parse_render_range("3-8:2", 10) == (3, 8, 2)
+    assert fcd.parse_render_range("3:8", 10) == (3, 8, 1)
+    assert fcd.parse_render_range("", 10) == (0, 9, 1)
+    assert fcd.parse_render_range((1, 4), 10) == (1, 4, 1)
+    with pytest.raises(ValueError):
+        fcd.parse_render_range("5-12", 10)
+    frames, src = _frames(), _sources()
+    p = tmp_path / "b.extxyz"
+    fcd.write_bundle(p, frames, src, atoms=[0], render_range="1-3")
+    assert fcd.read_bundle(p)["render_range"] == (1, 3, 1)
+    assert fcd.read_metadata(p)["render_range"] == (1, 3, 1)

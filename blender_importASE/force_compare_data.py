@@ -92,7 +92,8 @@ def from_labelled(frames, correction=None):
     return e, f
 
 
-def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=True, pbc=None):
+def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=True, pbc=None,
+                 render_range=None):
     """Write a bundle.
 
     frames   list of ase.Atoms (positions are drawn; calculators are ignored)
@@ -101,6 +102,8 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
     atoms    atom indices (0-based) to draw arrows on
     colors   ``#rrggbb`` per source (default PALETTE in order)
     pbc      periodicity for the unwrap (default: the first frame's)
+    render_range  (start, end, step) in bundle frames, or a string "start-end[:step]": the frames to render by
+             default (all frames stay on the timeline); None renders all
     """
     from ase.io import write
     names = [_clean_name(n) for n in sources]
@@ -121,6 +124,7 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
         if np.shape(e) != (n_f,) or np.shape(f) != (n_f, n_a, 3):
             raise ValueError(f"source {n}: energies {np.shape(e)}, forces {np.shape(f)}; need ({n_f},), "
                              f"({n_f}, {n_a}, 3)")
+    rr = parse_render_range(render_range, n_f) if render_range is not None else None
     shown = unwrap(frames, pbc) if do_unwrap else [a.copy() for a in frames]
     out = []
     for i, a in enumerate(shown):
@@ -130,6 +134,8 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
             del b.arrays[key]
         b.info = {"fc_sources": _encode(names), "fc_colors": _encode(colors), "fc_atoms": _encode(atoms),
                   "fc_label": label or "-", "fc_frame": i}
+        if rr is not None:
+            b.info["fc_render"] = _encode(rr)
         for n in names:
             e, f = sources[n]
             b.info[f"energy__{n}"] = float(e[i])
@@ -145,7 +151,8 @@ def read_metadata(path) -> dict:
     if "fc_sources" not in first.info:
         raise ValueError(f"{path} is not a force-comparison bundle (no fc_sources)")
     return {"sources": _decode(first.info["fc_sources"]), "colors": _decode(first.info["fc_colors"]),
-            "atoms": _decode(first.info["fc_atoms"], int), "label": str(first.info.get("fc_label", ""))}
+            "atoms": _decode(first.info["fc_atoms"], int), "label": str(first.info.get("fc_label", "")),
+            "render_range": tuple(_decode(first.info["fc_render"], int)) if "fc_render" in first.info else None}
 
 
 def read_bundle(path) -> dict:
@@ -163,16 +170,19 @@ def read_bundle(path) -> dict:
         raise ValueError(f"{path}: atom indices {sel} outside 0..{len(frames[0]) - 1}")
     energies = np.array([[a.info[f"energy__{n}"] for a in frames] for n in names], dtype=float)
     forces = np.array([[a.arrays[f"forces__{n}"] for a in frames] for n in names], dtype=float)
+    rr = tuple(_decode(info["fc_render"], int)) if "fc_render" in info else None
     return {"frames": frames, "sources": names, "colors": colors, "atoms": sel,
-            "label": str(info.get("fc_label", "")), "energies": energies, "forces": forces}
+            "label": str(info.get("fc_label", "")), "energies": energies, "forces": forces, "render_range": rr}
 
 
-def arrow_vectors(forces, atoms, mode="forces", ref=0):
+def arrow_vectors(forces, atoms, mode="forces", ref=0, gain=1.0):
     """Arrow vectors per source on the selected atoms: shape (n_src, n_frames, n_sel, 3).
-    mode 'forces': each source's force; 'diff': source minus the reference source (the reference row is zero)."""
+    mode 'forces': each source's force; with gain != 1 every source becomes reference + gain x (source -
+    reference), so arrows stay near the true force and the differences are magnified (the reference itself is
+    unchanged); 'diff': source minus the reference source (the reference row is zero)."""
     v = np.asarray(forces)[:, :, atoms, :]
     if mode == "forces":
-        return v.copy()
+        return v.copy() if gain == 1.0 else v[ref][None] + gain * (v - v[ref][None])
     if mode == "diff":
         return v - v[ref][None]
     raise ValueError(f"mode {mode!r}")
@@ -267,3 +277,50 @@ def scale_position(value, lo, hi):
     t = (value - lo) / (hi - lo)
     side = -1 if t < 0 else (1 if t > 1 else 0)
     return float(np.clip(t, 0.0, 1.0)), side
+
+
+def scale_vectors(v, scale=1.0, exponent=1.0, eps=1e-12):
+    """Arrow vectors with length scale x |v|^exponent (exponent 1: linear; < 1 compresses long arrows so short
+    ones stay visible), direction unchanged; works on any array whose last axis is xyz."""
+    v = np.asarray(v, dtype=float)
+    if exponent == 1.0:
+        return v * scale
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        f = np.where(n > eps, scale * n ** exponent / np.maximum(n, eps), 0.0)
+    return v * f
+
+
+def histograms(rel, lo, hi, bins=30, cumulative=False):
+    """Counts of each source's energies in ``bins`` equal bins over [lo, hi] (values outside go to the end bins,
+    like the markers; non-finite values are left out). Shape (n_src, bins), or with ``cumulative`` (n_src,
+    n_frames, bins): the counts over frames 0..f for every frame f."""
+    rel = np.asarray(rel, dtype=float)
+    idx = np.clip(np.floor((rel - lo) / (hi - lo) * bins), 0, bins - 1)
+    ok = np.isfinite(rel)
+    one_hot = np.zeros(rel.shape + (bins,))
+    s_i, f_i = np.nonzero(ok)
+    one_hot[s_i, f_i, idx[ok].astype(int)] = 1.0
+    return np.cumsum(one_hot, axis=1) if cumulative else one_hot.sum(axis=1)
+
+
+def parse_render_range(spec, n_frames) -> tuple:
+    """(start, end, step) in bundle frames from "start-end[:step]", "start:end[:step]" (end included) or a
+    (start, end[, step]) tuple; checked against 0..n_frames-1."""
+    if isinstance(spec, str):
+        s = spec.strip()
+        if not s:
+            return 0, n_frames - 1, 1
+        main, _, step = s.partition(":") if "-" in s else (s, "", "")
+        if "-" in main:
+            a, _, b = main.partition("-")
+        else:
+            parts = s.split(":")
+            a, b, step = parts[0], parts[1] if len(parts) > 1 else parts[0], parts[2] if len(parts) > 2 else ""
+        start, end, step = int(a), int(b), int(step) if step else 1
+    else:
+        t = tuple(int(x) for x in spec)
+        start, end, step = (t + (1,))[:3]
+    if not (0 <= start <= end < n_frames) or step < 1:
+        raise ValueError(f"render range {spec!r}: need 0 <= start <= end <= {n_frames - 1} and step >= 1")
+    return start, end, step

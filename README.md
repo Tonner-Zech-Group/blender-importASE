@@ -213,13 +213,20 @@ periodicity), `forces__<source>` arrays and `energy__<source>` values (eV), and 
 between them (atoms and arrows alike), useful for a handful of NEB images or DFT frames. The **ASE Forces** tab in
 the 3D view sidebar then sets, for the selected comparison:
 
-- arrow scale (A per eV/A; arrows shorter than 0.05 A are hidden, so use a larger scale for **Difference**),
-  arrows from the atom surface or centre;
+- arrow scale (A per eV/A) for **Forces** and a separate difference scale for **Difference** (arrows shorter
+  than 0.05 A are hidden); a **difference gain** (Forces mode: every arrow becomes reference + gain x (source -
+  reference), so small disagreements show while the arrows stay near the true force); a **length exponent**
+  (length = scale x |F|^exponent; below 1 compresses long arrows); arrows from the atom surface or centre;
 - **Forces** (each source) or **Difference** (each source minus the reference source, which is then not drawn);
 - the energy zero: each source at its own reference frame, every source at the reference method's value at that
   frame, or a fixed value (eV); the reference frame is a bundle index (timeline frame = index x frames per step);
 - the unit (kJ/mol or eV) and the range: automatic (all frames and sources, widened to round numbers) or fixed (in
-  the display unit).
+  the display unit);
+- an optional **histogram** in each source's row: over all frames, or over the frames up to the current one
+  (grows during playback);
+- the **render frames** (`start-end[:step]` in bundle frames, empty = all): sets the scene's frame range and step;
+  every frame stays on the timeline. A bundle can carry a default (`write_bundle(render_range=...)`,
+  `tools/force_bundle.py --render 10-40:2`).
 
 **Apply** redraws arrows and scale; settings that do not fit the bundle are reported and change nothing. The scale
 is parented to the scene camera (one is created, looking down at the selected atoms, if the scene has none); after
