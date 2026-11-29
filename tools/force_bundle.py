@@ -6,11 +6,13 @@
 
 Source kinds (one ``--source NAME=KIND:ARG`` per model or method, drawn in the given order, the first is the
 default reference):
-  labels:FILE   frames with energies and forces readable by ASE (vasprun.xml, OUTCAR, extxyz, ...); must hold
-                as many frames as the selected trajectory frames, in the same order
+  labels:FILE   frames with energies and forces readable by ASE (vasprun.xml, OUTCAR, extxyz, ...): either the
+                whole trajectory (--index is applied to it too) or just the selected frames; positions must
+                match the trajectory frames within 1e-3 A
   mace:MODEL    a MACE model evaluated on the frames (needs mace-torch; head via --mace-head, device --device)
-  array:NPZ     arrays ``energies`` (n_frames,) in eV and ``forces`` (n_frames, n_atoms, 3) in eV/A
-Positions are unwrapped step by step (x, y periodic) unless --no-unwrap. Only ASE and numpy are needed, plus
+  array:NPZ     arrays ``energies`` (n_frames,) in eV and ``forces`` (n_frames, n_atoms, 3) in eV/A, for the
+                whole trajectory or the selected frames (as labels)
+Positions are unwrapped step by step (with the frames' own periodicity) unless --no-unwrap. Only ASE and numpy are needed, plus
 mace-torch for mace sources. For corrections such as subtracting analytic D3 from DFT, use the Python API
 (``force_compare_data.evaluate`` / ``from_labelled`` with ``correction=``).
 """
@@ -38,22 +40,41 @@ def _mace(model: str, head: str | None, device: str):
     return MACECalculator(model_paths=model, device=device, default_dtype="float64", **kw)
 
 
-def load_source(spec: str, frames, args) -> tuple[str, tuple[np.ndarray, np.ndarray]]:
+POS_TOL = 1e-3          # A: labelled frames must sit where the trajectory frames are
+
+
+def _pick(n_given: int, n_full: int, sel: np.ndarray, what: str) -> np.ndarray:
+    """Rows of a source to use: the --index selection when the source spans the whole trajectory, all rows
+    when it already holds just the selected frames."""
+    if n_given == n_full:
+        return sel
+    if n_given == len(sel):
+        return np.arange(n_given)
+    sys.exit(f"{what}: {n_given} frames, but the trajectory has {n_full} and the selection {len(sel)}")
+
+
+def load_source(spec: str, frames, n_full: int, sel: np.ndarray, args):
     name, _, rest = spec.partition("=")
     kind, _, arg = rest.partition(":")
     if not name or not kind or not arg:
         sys.exit(f"--source {spec!r}: expected NAME=KIND:ARG")
     if kind == "labels":
+        from ase.geometry import find_mic
         from ase.io import read
         lab = read(arg, index=":")
-        if len(lab) != len(frames):
-            sys.exit(f"source {name}: {len(lab)} labelled frames for {len(frames)} trajectory frames")
+        lab = [lab[i] for i in _pick(len(lab), n_full, sel, f"source {name}")]
+        worst = max(float(np.linalg.norm(find_mic(a.positions - b.positions, b.cell, pbc=b.pbc)[0], axis=1).max())
+                    for a, b in zip(lab, frames))
+        if worst > POS_TOL:
+            sys.exit(f"source {name}: labelled frames differ from the trajectory frames by up to {worst:.3g} A "
+                     f"(different frames or order?)")
         return name, fcd.from_labelled(lab)
     if kind == "mace":
         return name, fcd.evaluate(frames, _mace(arg, args.mace_head, args.device))
     if kind == "array":
         z = np.load(arg)
-        return name, (np.asarray(z["energies"], dtype=float), np.asarray(z["forces"], dtype=float))
+        rows = _pick(len(z["energies"]), n_full, sel, f"source {name}")
+        return name, (np.asarray(z["energies"], dtype=float)[rows], np.asarray(z["forces"], dtype=float)[rows])
     sys.exit(f"source {name}: unknown kind {kind!r} (labels, mace, array)")
 
 
@@ -71,9 +92,16 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args(argv)
     from ase.io import read
-    frames = read(args.traj, index=args.index)
-    frames = frames if isinstance(frames, list) else [frames]
-    sources = dict(load_source(s, frames, args) for s in args.source)
+    from ase.io.formats import string2index
+    full = read(args.traj, index=":")
+    sel = np.arange(len(full))[string2index(args.index)]
+    sel = np.atleast_1d(sel)
+    frames = [full[i] for i in sel]
+    names = [spec.partition("=")[0] for spec in args.source]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        sys.exit(f"duplicate source names: {', '.join(dup)}")
+    sources = dict(load_source(s, frames, len(full), sel, args) for s in args.source)
     fcd.write_bundle(args.out, frames, sources, [int(i) for i in args.atoms.split(",")],
                      colors=args.colors.split(",") if args.colors else None, label=args.label,
                      do_unwrap=not args.no_unwrap)

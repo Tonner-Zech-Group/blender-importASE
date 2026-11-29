@@ -2,11 +2,15 @@
 with one marker per source, for a frame series written by ``force_compare_data.write_bundle``.
 
 File > Import > "ASE force comparison (.extxyz)" builds the structure with the add-on's geometry-nodes atoms and
-bonds (Blender frame n = bundle frame n), one arrow per selected atom and source (colour of the source, keyframed
-per frame), and an energy scale parented to the scene camera: a bar from the lowest to the highest relative energy,
-one row per source with its name and a marker at its energy in the current frame. The sidebar panel
-(View3D > Sidebar > ASE Forces) changes arrow scale, mode, reference, energy zero, unit and range; "Apply" rebuilds
-arrows and scale from the stored bundle without re-importing the structure.
+bonds (Blender frame n x step = bundle frame n), one arrow per selected atom and source (colour of the source),
+and an energy scale parented to the scene camera: a bar over the range of relative energies, one row per source
+with its name and a marker at its energy in the current frame. The sidebar panel (View3D > Sidebar > ASE Forces)
+changes arrow scale, mode, reference, energy zero, unit and range; "Apply" redraws arrows and scale from the stored
+bundle without re-importing the structure.
+
+Animation: each arrow is an empty at the atom (location and rotation keyed, linear) with a shaft and a head as
+children (length keyed), so with frames per step > 1 the arrows interpolate together with the atoms; the
+structure's own frame curve is made linear for the same reason. Keys are written in bulk, not one call per key.
 """
 from __future__ import annotations
 
@@ -15,10 +19,10 @@ import os
 import bpy
 import numpy as np
 from bpy_extras.io_utils import ImportHelper
-from mathutils import Vector
 
 from . import force_compare_data as fcd
 from .node_networks.bond_mat import create_bondmat
+from .node_networks.compat import set_mod_input
 from .node_networks.hide_atoms import hide_atoms
 from .node_networks.nodes_atoms_and_bonds import atoms_and_bonds, read_structure, set_atoms_node_group
 from .utils import atomcolors
@@ -26,13 +30,57 @@ from .utils import atomcolors
 SHAFT_RADIUS = 0.07     # A
 HEAD_RADIUS = 0.18      # A
 HEAD_LENGTH = 0.35      # A
-ATOM_SCALE = 0.66       # display radius = ATOM_SCALE x covalent radius (the atoms_and_bonds default, Socket_2)
+ATOM_SCALE = 0.66       # display radius = ATOM_SCALE x covalent radius (atoms_and_bonds input Socket_2)
 MIN_ARROW = 0.05        # A: shorter arrows are hidden
+NAME_MAX = 14           # legend names longer than this are cut
 TEXT_COLOR = "#262A31"
 PANEL_COLOR = "#F4F4F4"
+ROLE = "fc_role"        # custom property marking the collections this module owns: comparison, arrows, scale
 
 
-# ── materials and meshes ────────────────────────────────────────────────────────────────────────────────────
+# ── keys, materials, meshes ─────────────────────────────────────────────────────────────────────────────────
+_INTERP = {"CONSTANT": 0, "LINEAR": 1, "BEZIER": 2}
+
+
+def _fcurve(id_, data_path: str, index: int):
+    ad = id_.animation_data or id_.animation_data_create()
+    if ad.action is None:
+        ad.action = bpy.data.actions.new(f"{id_.name}_fc")
+    act = ad.action
+    if hasattr(act, "fcurve_ensure_for_datablock"):          # layered actions (Blender 4.4+)
+        return act.fcurve_ensure_for_datablock(id_, data_path, index=index)
+    return act.fcurves.find(data_path, index=index) or act.fcurves.new(data_path, index=index)
+
+
+def write_keys(id_, data_path: str, index: int, frames, values, interpolation: str = "LINEAR") -> None:
+    """Replace the keys of one channel in one go (keyframe_points.add + foreach_set)."""
+    fc = _fcurve(id_, data_path, index)
+    kp = fc.keyframe_points
+    kp.clear()
+    kp.add(len(frames))
+    co = np.empty(2 * len(frames))
+    co[0::2], co[1::2] = frames, values
+    kp.foreach_set("co", co)
+    try:
+        kp.foreach_set("interpolation", [_INTERP[interpolation]] * len(frames))
+    except (TypeError, AttributeError, KeyError):
+        for k in kp:
+            k.interpolation = interpolation
+    fc.update()
+
+
+def all_fcurves(id_) -> list:
+    ad = id_.animation_data
+    if ad is None or ad.action is None:
+        return []
+    act = ad.action
+    if getattr(act, "layers", None):                         # layered action: the assigned slot's channelbag
+        from bpy_extras import anim_utils
+        cb = anim_utils.action_get_channelbag_for_slot(act, ad.action_slot)
+        return list(cb.fcurves) if cb else []
+    return list(getattr(act, "fcurves", []))
+
+
 def _rgba(hexcol: str) -> tuple:
     h = hexcol.lstrip("#")
     srgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
@@ -50,18 +98,17 @@ def _material(name: str, hexcol: str, emissive: bool) -> bpy.types.Material:
         sh = nt.nodes.new("ShaderNodeEmission")
         sh.inputs["Color"].default_value = _rgba(hexcol)
         sh.inputs["Strength"].default_value = 1.0
-        nt.links.new(sh.outputs[0], out.inputs["Surface"])
     else:
         sh = nt.nodes.new("ShaderNodeBsdfPrincipled")
         sh.inputs["Base Color"].default_value = _rgba(hexcol)
         sh.inputs["Roughness"].default_value = 0.4
-        nt.links.new(sh.outputs[0], out.inputs["Surface"])
+    nt.links.new(sh.outputs[0], out.inputs["Surface"])
     mat.diffuse_color = _rgba(hexcol)
     return mat
 
 
 def _cylinder_mesh(name: str, r_base: float, r_top: float, segments: int = 24) -> bpy.types.Mesh:
-    """Unit-height cylinder or cone along +z with its base at the origin."""
+    """Unit-height cylinder or cone along +z with its base at the origin; smooth sides, flat caps."""
     import bmesh
     me = bpy.data.meshes.get(name)
     if me is not None:
@@ -74,7 +121,7 @@ def _cylinder_mesh(name: str, r_base: float, r_top: float, segments: int = 24) -
     bm.to_mesh(me)
     bm.free()
     for p in me.polygons:
-        p.use_smooth = True
+        p.use_smooth = abs(p.normal.z) < 0.99
     return me
 
 
@@ -87,121 +134,132 @@ def _panel_mesh() -> bpy.types.Mesh:
     return me
 
 
-def _new_object(name: str, data, coll: bpy.types.Collection, mat=None) -> bpy.types.Object:
+def _new_object(name: str, data, coll: bpy.types.Collection, mat=None, parent=None) -> bpy.types.Object:
     ob = bpy.data.objects.new(name, data)
     coll.objects.link(ob)
     if mat is not None:
-        if getattr(ob.data, "materials", None) is not None and len(ob.data.materials) == 0:
+        if len(ob.data.materials) == 0:
             ob.data.materials.append(mat)
         ob.material_slots[0].link = "OBJECT"
         ob.material_slots[0].material = mat
-    ob.visible_shadow = False
+    if data is not None:
+        ob.visible_shadow = False
+    ob.parent = parent
     return ob
 
 
-def _child_collection(parent: bpy.types.Collection, name: str) -> bpy.types.Collection:
+def _child_collection(parent: bpy.types.Collection, name: str, role: str) -> bpy.types.Collection:
     c = bpy.data.collections.new(name)
+    c[ROLE] = role
     parent.children.link(c)
     return c
 
 
 def _remove_collection(coll: bpy.types.Collection) -> None:
+    """Remove a collection with its objects, their actions and text curves (shared meshes stay)."""
     for child in list(coll.children):
         _remove_collection(child)
     for ob in list(coll.objects):
+        act = ob.animation_data.action if ob.animation_data else None
+        data = ob.data
         bpy.data.objects.remove(ob, do_unlink=True)
+        if act is not None and act.users == 0:
+            bpy.data.actions.remove(act)
+        if isinstance(data, bpy.types.TextCurve) and data.users == 0:
+            bpy.data.curves.remove(data)
     bpy.data.collections.remove(coll)
 
 
-try:                    # add-on 2.3+ ships this; 2.1 (main) does not
-    from .node_networks.compat import set_mod_input
-except ImportError:
-    def set_mod_input(mod, identifier, value):
-        """Set a geometry-nodes modifier input on any Blender version (5.2 moved them to mod.properties)."""
-        if bpy.app.version >= (5, 2, 0):
-            getattr(mod.properties.inputs, identifier).value = value
-        else:
-            mod[identifier] = value
-        mod.id_data.update_tag()
+def _children_with_role(coll: bpy.types.Collection, role: str) -> list:
+    return [c for c in coll.children if c.get(ROLE) == role]
 
 
 # ── structure ───────────────────────────────────────────────────────────────────────────────────────────────
 def draw_structure(frames, name: str, resolution: int = 16, step: int = 1) -> bpy.types.Object:
-    """The add-on's geometry-nodes atoms and bonds, positions keyed so Blender frame n x step = frames[n]; with
-    step > 1 Blender interpolates between frames (needs the add-on's read_structure with frame_interpolation,
-    version 2.3 and later)."""
+    """The add-on's geometry-nodes atoms and bonds, positions keyed so Blender frame n x step = frames[n]. With
+    step > 1 the structure's frame curve is linear, the same interpolation the arrows use."""
     atoms = frames[0]
     atomcolors().setup_materials(atoms, colorbonds=False)
-    if step == 1:
-        obj, _ = read_structure(frames if len(frames) > 1 else atoms, name, animate=len(frames) > 1)
+    if len(frames) > 1:
+        obj, mesh = read_structure(frames, name, animate=True, frame_interpolation=step)
+        if step > 1 and mesh.shape_keys is not None:
+            for fc in all_fcurves(mesh.shape_keys):
+                if fc.data_path == "eval_time":
+                    for k in fc.keyframe_points:
+                        k.interpolation = "LINEAR"
+                    fc.update()
     else:
-        try:
-            obj, _ = read_structure(frames, name, animate=True, frame_interpolation=step)
-        except TypeError as exc:
-            raise RuntimeError("frames per step > 1 needs blender-importASE 2.3 or later") from exc
+        obj, _ = read_structure(atoms, name, animate=False)
     hide_atoms(obj, atoms, modifier="GeometryNodes")
     set_atoms_node_group()
     bondmat = create_bondmat(colorbonds=False, name="_".join(sorted(set(atoms.get_chemical_symbols()))))
     group = atoms_and_bonds(obj, atoms, "GeometryNodes.001", bondmat=bondmat)
     mod = obj.modifiers["GeometryNodes.001"]
     mod.node_group = group
-    set_mod_input(mod, "Socket_2", 0.66)
+    set_mod_input(mod, "Socket_2", ATOM_SCALE)
     set_mod_input(mod, "Socket_3", 0.1)
     set_mod_input(mod, "Socket_4", resolution)
     return obj
 
 
 # ── arrows ──────────────────────────────────────────────────────────────────────────────────────────────────
-def draw_arrows(bundle: dict, coll: bpy.types.Collection, scale: float, mode: str, ref: int,
+def draw_arrows(bundle: dict, coll: bpy.types.Collection, tag: str, scale: float, mode: str, ref: int,
                 from_surface: bool = True, step: int = 1) -> int:
-    """One shaft + head per selected atom and source, keyed per frame. In mode 'diff' the reference is not drawn.
-    With ``from_surface`` the tail sits on the drawn atom sphere instead of its centre (the length stays
-    force x scale), so the sphere does not hide the arrow. Returns the number of arrows."""
+    """Per selected atom and source an empty at the atom (location and rotation keyed, linear, quaternion sign
+    continuous) with a shaft and a head (length keyed). The tail sits on the drawn atom sphere when
+    ``from_surface``; the length is |vector| x scale; arrows shorter than MIN_ARROW are hidden. In mode 'diff' the
+    reference is not drawn. Returns the number of arrows."""
     from ase.data import covalent_radii
     vec = fcd.arrow_vectors(bundle["forces"], bundle["atoms"], mode, ref)
     numbers = bundle["frames"][0].get_atomic_numbers()
+    positions = np.array([f.positions for f in bundle["frames"]])
+    frames = np.arange(len(bundle["frames"]), dtype=float) * step
     shaft_me = _cylinder_mesh("fc_arrow_shaft", SHAFT_RADIUS, SHAFT_RADIUS)
     head_me = _cylinder_mesh("fc_arrow_head", HEAD_RADIUS, 0.0)
-    zhat = Vector((0.0, 0.0, 1.0))
     n = 0
     for s, (src, col) in enumerate(zip(bundle["sources"], bundle["colors"])):
         if mode == "diff" and s == ref:
             continue
-        mat = _material(f"fc_arrow_{src}", col, emissive=False)
+        mat = _material(f"fc_{tag}_arrow_{src}", col, emissive=False)
         for k, atom in enumerate(bundle["atoms"]):
-            shaft = _new_object(f"fc_{src}_a{atom}_shaft", shaft_me, coll, mat)
-            head = _new_object(f"fc_{src}_a{atom}_head", head_me, coll, mat)
-            for ob in (shaft, head):
-                ob.rotation_mode = "QUATERNION"
+            v = vec[s, :, k] * scale
+            length = np.linalg.norm(v, axis=1)
+            length = np.where(np.isfinite(length), length, 0.0)
+            show = length >= MIN_ARROW
+            head = np.where(show, np.minimum(HEAD_LENGTH, 0.5 * length), 0.0)
+            shaft_len = np.where(show, length - head, 0.0)
             r_atom = ATOM_SCALE * covalent_radii[numbers[atom]] if from_surface else 0.0
-            for f, frame in enumerate(bundle["frames"]):
-                v = Vector(vec[s, f, k]) * scale
-                length = v.length
-                tail = Vector(frame.positions[atom]) + (v.normalized() * r_atom if length > 1e-9 else Vector())
-                q = zhat.rotation_difference(v.normalized()) if length > 1e-9 else zhat.rotation_difference(zhat)
-                show = length >= MIN_ARROW
-                head_len = min(HEAD_LENGTH, 0.5 * length) if show else 0.0
-                shaft.location, shaft.rotation_quaternion = tail, q
-                shaft.scale = (1.0, 1.0, max(length - head_len, 0.0)) if show else (0.0, 0.0, 0.0)
-                head.location = tail + v.normalized() * (length - head_len) if show else tail
-                head.rotation_quaternion = q
-                head.scale = (1.0, 1.0, head_len) if show else (0.0, 0.0, 0.0)
-                for ob in (shaft, head):
-                    ob.keyframe_insert("location", frame=f * step)
-                    ob.keyframe_insert("rotation_quaternion", frame=f * step)
-                    ob.keyframe_insert("scale", frame=f * step)
+            q = fcd.arrow_rotations(v)
+            base = f"fc_{tag}_{src}_a{atom}"
+            pivot = _new_object(base, None, coll)
+            pivot.empty_display_size = 0.2
+            pivot.rotation_mode = "QUATERNION"
+            shaft = _new_object(f"{base}_shaft", shaft_me, coll, mat, parent=pivot)
+            tip = _new_object(f"{base}_head", head_me, coll, mat, parent=pivot)
+            shaft.location = (0.0, 0.0, r_atom)
+            for i in range(3):
+                write_keys(pivot, "location", i, frames, positions[:, atom, i])
+            for i in range(4):
+                write_keys(pivot, "rotation_quaternion", i, frames, q[:, i])
+            on = show.astype(float)
+            for i, val in enumerate((on, on, shaft_len)):
+                write_keys(shaft, "scale", i, frames, val)
+            write_keys(tip, "location", 2, frames, r_atom + shaft_len)
+            for i, val in enumerate((on, on, head)):
+                write_keys(tip, "scale", i, frames, val)
             n += 1
     return n
 
 
 # ── energy scale ────────────────────────────────────────────────────────────────────────────────────────────
-def _scene_camera(scene, center: Vector, radius: float) -> bpy.types.Object:
+def _scene_camera(scene, center, radius: float) -> bpy.types.Object:
+    from mathutils import Vector
     if scene.camera is not None:
         return scene.camera
     cam = bpy.data.objects.new("fc_camera", bpy.data.cameras.new("fc_camera"))
     scene.collection.objects.link(cam)
     direction = Vector((0.0, -1.0, 0.6)).normalized()
-    cam.location = center + direction * max(5.0 * radius, 18.0)
+    cam.location = Vector(center) + direction * max(5.0 * radius, 18.0)
     cam.rotation_mode = "QUATERNION"
     cam.rotation_quaternion = (-direction).to_track_quat("-Z", "Y")
     cam.data.shift_y = -0.08          # lift the subject above the energy scale band
@@ -223,114 +281,156 @@ def _text(name: str, body: str, coll, mat, size: float, loc: tuple, align: str, 
     cu.size = size
     cu.align_x = align
     cu.align_y = "CENTER"
-    ob = _new_object(name, cu, coll, None)
+    ob = _new_object(name, cu, coll, parent=parent)
     ob.data.materials.append(mat)
-    ob.parent = parent
     ob.location = loc
     return ob
 
 
-def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, scene, zero: str, ref_frame: int, ref: int,
-                      fixed: float, unit: str, range_mode: str, vmin: float, vmax: float, step: int = 1) -> tuple:
-    """Bar, tick labels, unit, and per source a row with its name and a marker keyed per frame. Returns (lo, hi)."""
-    rel = fcd.relative_energies(bundle["energies"], zero, ref_frame, ref, fixed, unit)
-    lo, hi = fcd.energy_range(rel, range_mode, vmin, vmax)
-    pos = np.array([f.positions for f in bundle["frames"]])[:, bundle["atoms"]]
-    center = Vector(pos.reshape(-1, 3).mean(axis=0))
-    cam = _scene_camera(scene, center, float(np.ptp(pos.reshape(-1, 3), axis=0).max() or 5.0))
-    depth = max(cam.data.clip_start * 20.0, 0.5)
+def _label(v: float, lo: float, hi: float) -> str:
+    return f"{v:.0f}" if abs(hi - lo) >= 10 else f"{v:.3g}"
+
+
+def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, tag: str, scene, rel, lo: float, hi: float,
+                      unit: str, step: int = 1) -> None:
+    """Panel, bar, tick labels, unit, and per source a row with swatch, name and a marker keyed per frame: at its
+    value inside the range, at the end pointing outwards when outside it, hidden when the energy is not finite."""
+    pos = np.array([f.positions for f in bundle["frames"]])[:, bundle["atoms"]].reshape(-1, 3)
+    cam = _scene_camera(scene, pos.mean(axis=0), float(np.ptp(pos, axis=0).max() or 5.0))
+    depth = max(cam.data.clip_start * 1.5, 0.01)       # just past the near clip plane, in front of everything
     x0, x1, y0, y1 = _frame_box(scene, cam, depth)
     w, h = x1 - x0, y1 - y0
     z = -depth
     textmat = _material("fc_text", TEXT_COLOR, emissive=True)
-    n_src = len(bundle["sources"])
+    names = [n if len(n) <= NAME_MAX else n[:NAME_MAX - 1] + "…" for n in bundle["sources"]]
+    n_src = len(names)
+    size = 0.028 * h
     row_h = 0.035 * h
     bar_y = y0 + 0.06 * h
-    bx0, bx1 = x0 + 0.22 * w, x1 - 0.12 * w
-    panel_top = bar_y + (n_src + 0.8) * row_h
-    panel = _new_object("fc_scale_panel", _panel_mesh(), coll, _material("fc_panel", PANEL_COLOR, emissive=True))
-    panel.parent = cam
-    panel.location = (x0 - 0.05 * w, y0 - 0.05 * h, z - 0.01 * depth)   # just behind, overlapping the frame edges
-    panel.scale = (1.1 * w, panel_top - y0 + 0.05 * h, 1.0)
-    bar = _new_object("fc_scale_bar", _cylinder_mesh("fc_scale_bar_mesh", 1.0, 1.0, 8), coll, textmat)
-    bar.parent = cam
+    bx0 = x0 + max(0.22 * w, 0.06 * w + 0.6 * size * max(len(n) for n in names) + 0.03 * w)
+    bx1 = x1 - 0.12 * w
+    panel = _new_object(f"fc_{tag}_scale_panel", _panel_mesh(), coll, _material("fc_panel", PANEL_COLOR, True),
+                        parent=cam)
+    panel.location = (x0 - 0.05 * w, y0 - 0.05 * h, z - 0.005 * depth)   # just behind, past the frame edges
+    panel.scale = (1.1 * w, bar_y + (n_src + 0.8) * row_h - y0 + 0.05 * h, 1.0)
+    bar = _new_object(f"fc_{tag}_scale_bar", _cylinder_mesh("fc_scale_bar_mesh", 1.0, 1.0, 8), coll, textmat,
+                      parent=cam)
     bar.rotation_euler = (0.0, np.pi / 2, 0.0)
     bar.location = (bx0, bar_y, z)
     bar.scale = (0.0025 * h, 0.0025 * h, bx1 - bx0)
-    size = 0.028 * h
-    _text("fc_scale_lo", f"{lo:.0f}" if abs(hi - lo) > 5 else f"{lo:.2f}", coll, textmat, size,
-          (bx0, bar_y - 0.03 * h, z), "CENTER", cam)
-    _text("fc_scale_hi", f"{hi:.0f}" if abs(hi - lo) > 5 else f"{hi:.2f}", coll, textmat, size,
-          (bx1, bar_y - 0.03 * h, z), "CENTER", cam)
-    if 0.08 < fcd.scale_position(0.0, lo, hi) < 0.92:      # a zero label close to an end would collide with it
-        xz = bx0 + fcd.scale_position(0.0, lo, hi) * (bx1 - bx0)
-        _text("fc_scale_zero", "0", coll, textmat, size, (xz, bar_y - 0.03 * h, z), "CENTER", cam)
-    _text("fc_scale_unit", unit, coll, textmat, size, (bx1 + 0.02 * w, bar_y, z), "LEFT", cam)
+    _text(f"fc_{tag}_scale_lo", _label(lo, lo, hi), coll, textmat, size, (bx0, bar_y - 0.03 * h, z), "CENTER", cam)
+    _text(f"fc_{tag}_scale_hi", _label(hi, lo, hi), coll, textmat, size, (bx1, bar_y - 0.03 * h, z), "CENTER", cam)
+    t0, _ = fcd.scale_position(0.0, lo, hi)
+    if lo < 0.0 < hi and 0.08 < t0 < 0.92:              # a zero label close to an end would collide with it
+        _text(f"fc_{tag}_scale_zero", "0", coll, textmat, size, (bx0 + t0 * (bx1 - bx0), bar_y - 0.03 * h, z),
+              "CENTER", cam)
+    _text(f"fc_{tag}_scale_unit", unit, coll, textmat, size, (bx1 + 0.02 * w, bar_y, z), "LEFT", cam)
     marker_me = _cylinder_mesh("fc_marker_mesh", 1.0, 0.0, 3)
-    for s, (src, col) in enumerate(zip(bundle["sources"], bundle["colors"])):
+    frames = np.arange(rel.shape[1], dtype=float) * step
+    # cone tip along local +z; down (inside the range), right (above), left (below)
+    turn = {0: (np.pi / 2, 0.0, 0.0), 1: (0.0, np.pi / 2, 0.0), -1: (0.0, -np.pi / 2, 0.0)}
+    for s, (src, name, col) in enumerate(zip(bundle["sources"], names, bundle["colors"])):
         y = bar_y + (n_src - s) * row_h
-        mat = _material(f"fc_label_{src}", col, emissive=True)
-        _text(f"fc_name_{src}", src, coll, textmat, size, (x0 + 0.06 * w, y, z), "LEFT", cam)
-        sw = _new_object(f"fc_swatch_{src}", _panel_mesh(), coll, mat)      # colour key left of the name
-        sw.parent = cam
+        mat = _material(f"fc_{tag}_label_{src}", col, emissive=True)
+        _text(f"fc_{tag}_name_{src}", name, coll, textmat, size, (x0 + 0.06 * w, y, z), "LEFT", cam)
+        sw = _new_object(f"fc_{tag}_swatch_{src}", _panel_mesh(), coll, mat, parent=cam)
         sw.location = (x0 + 0.035 * w, y - 0.35 * size, z)
         sw.scale = (0.7 * size, 0.7 * size, 1.0)
-        m = _new_object(f"fc_marker_{src}", marker_me, coll, mat)
-        m.parent = cam
-        m.rotation_euler = (np.pi / 2, 0.0, 0.0)      # cone axis to -y: the tip points down, towards the bar
-        m.scale = (0.012 * h, 0.012 * h, 0.022 * h)
-        for f in range(rel.shape[1]):
-            m.location = (bx0 + fcd.scale_position(rel[s, f], lo, hi) * (bx1 - bx0), y + 0.011 * h, z)
-            m.keyframe_insert("location", frame=f * step)
-    return lo, hi
+        m = _new_object(f"fc_{tag}_marker_{src}", marker_me, coll, mat, parent=cam)
+        m.location = (bx0, y + 0.011 * h, z)
+        placed = [fcd.scale_position(v, lo, hi) for v in rel[s]]
+        xs = np.array([bx0 + (t if t is not None else 0.0) * (bx1 - bx0) for t, _ in placed])
+        visible = np.array([t is not None for t, _ in placed], dtype=float)
+        write_keys(m, "location", 0, frames, xs)
+        for i, ang in enumerate(zip(*[turn[side] for _, side in placed])):
+            write_keys(m, "rotation_euler", i, frames, np.array(ang), "CONSTANT")
+        for i, size_i in enumerate((0.012 * h, 0.012 * h, 0.022 * h)):
+            write_keys(m, "scale", i, frames, visible * size_i, "CONSTANT")
 
 
 # ── build and settings ──────────────────────────────────────────────────────────────────────────────────────
+def _sources(coll) -> list:
+    return fcd._decode(coll.get("fc_sources", "")) if coll is not None and coll.get("fc_sources") else []
+
+
+def prepare(coll: bpy.types.Collection, st) -> tuple:
+    """Everything that can fail, before anything is removed: (bundle, ref index, rel energies, lo, hi).
+    Raises ValueError with a message for the user."""
+    path = coll.get("fc_bundle")
+    if not path or not os.path.isfile(bpy.path.abspath(path)):
+        raise ValueError(f"bundle file {path!r} not found - re-import it")
+    bundle = fcd.read_bundle(bpy.path.abspath(path))
+    if st.reference not in bundle["sources"]:
+        raise ValueError(f"reference {st.reference!r} is not a source of this bundle")
+    ref = bundle["sources"].index(st.reference)
+    if not 0 <= st.ref_frame < len(bundle["frames"]):
+        raise ValueError(f"reference frame {st.ref_frame} outside 0..{len(bundle['frames']) - 1} (bundle frames)")
+    rel = fcd.relative_energies(bundle["energies"], st.energy_zero.lower(), st.ref_frame, ref, st.fixed_energy,
+                                st.unit)
+    lo, hi = fcd.energy_range(rel, st.range_mode.lower(), st.range_min, st.range_max)
+    return bundle, ref, rel, lo, hi
+
+
 def build_overlay(context, coll: bpy.types.Collection) -> dict:
-    """(Re)draw arrows and energy scale of one comparison collection with the scene's current settings."""
+    """(Re)draw arrows and energy scale of one comparison with the scene's current settings; only the active
+    comparison's scale is shown. Raises ValueError (nothing changed) when the settings do not fit the bundle."""
     st = context.scene.fc_settings
-    bundle = fcd.read_bundle(coll["fc_bundle"])
-    for name in ("fc_arrows", "fc_scale"):
-        old = coll.children.get(f"{name}_{coll.name}")
-        if old is not None:
+    bundle, ref, rel, lo, hi = prepare(coll, st)
+    for role in ("arrows", "scale"):
+        for old in _children_with_role(coll, role):
             _remove_collection(old)
-    ref = min(st.reference, len(bundle["sources"]) - 1)
-    arrows = _child_collection(coll, f"fc_arrows_{coll.name}")
+    tag = coll.get("fc_tag", coll.name)
     step = int(coll.get("fc_step", 1))
-    n = draw_arrows(bundle, arrows, st.arrow_scale, st.mode.lower(), ref, st.from_surface, step)
-    lo = hi = None
+    arrows = _child_collection(coll, f"fc_arrows_{tag}", "arrows")
+    n = draw_arrows(bundle, arrows, tag, st.arrow_scale, st.mode.lower(), ref, st.from_surface, step)
     if st.show_scale:
-        scale = _child_collection(coll, f"fc_scale_{coll.name}")
-        lo, hi = draw_energy_scale(bundle, scale, context.scene, st.energy_zero.lower(), st.ref_frame, ref,
-                                   st.fixed_energy, st.unit, st.range_mode.lower(), st.range_min, st.range_max,
-                                   step)
-    return {"arrows": n, "range": (lo, hi), "sources": bundle["sources"]}
+        scale = _child_collection(coll, f"fc_scale_{tag}", "scale")
+        draw_energy_scale(bundle, scale, tag, context.scene, rel, lo, hi, st.unit, step)
+    for other in bpy.data.collections:                 # one scale on screen: the active comparison's
+        if other.get(ROLE) == "scale":
+            mine = other.name in {c.name for c in coll.children}
+            other.hide_viewport = other.hide_render = not mine
+    return {"arrows": n, "range": (lo, hi) if st.show_scale else None, "sources": bundle["sources"]}
+
+
+_ENUM_CACHE: list = []
+
+
+def _reference_items(self, context):
+    names = _sources(self.active) or ["(none)"]
+    _ENUM_CACHE[:] = [(n, n, f"source {n}") for n in names]     # Blender needs the strings kept alive
+    return _ENUM_CACHE
+
+
+def _is_comparison(self, coll) -> bool:
+    return coll.get(ROLE) == "comparison"
 
 
 class FCSettings(bpy.types.PropertyGroup):
-    arrow_scale: bpy.props.FloatProperty(name="Arrow scale", description="Arrow length in A per eV/A",
-                                         default=2.0, min=0.0)
+    active: bpy.props.PointerProperty(name="Comparison", type=bpy.types.Collection, poll=_is_comparison,
+                                      description="The imported comparison the panel acts on")
+    arrow_scale: bpy.props.FloatProperty(name="Arrow scale (A per eV/A)", default=2.0, min=0.0,
+                                         description="Arrow length per force; arrows below 0.05 A are hidden")
+    from_surface: bpy.props.BoolProperty(name="Arrows from atom surface", default=True,
+                                         description="Start arrows on the drawn atom sphere, not at its centre")
     mode: bpy.props.EnumProperty(name="Arrows", items=[
         ("FORCES", "Forces", "Each source's own force"),
         ("DIFF", "Difference", "Each source minus the reference source (reference not drawn)")], default="FORCES")
-    reference: bpy.props.IntProperty(name="Reference source", description="0-based index in the source list",
-                                     default=0, min=0)
+    reference: bpy.props.EnumProperty(name="Reference source", items=_reference_items)
     energy_zero: bpy.props.EnumProperty(name="Energy zero", items=[
         ("OWN_FRAME", "Own, at reference frame", "Each source minus its own energy at the reference frame"),
         ("REF_METHOD", "Reference method", "Every source minus the reference source's energy at the reference frame"),
         ("FIXED", "Fixed value", "Every source minus a fixed energy (eV)")], default="OWN_FRAME")
-    ref_frame: bpy.props.IntProperty(name="Reference frame", default=0, min=0)
+    ref_frame: bpy.props.IntProperty(name="Reference frame (bundle)", default=0, min=0,
+                                     description="Index in the bundle, not the timeline frame (timeline = index x step)")
     fixed_energy: bpy.props.FloatProperty(name="Fixed energy (eV)", default=0.0)
     unit: bpy.props.EnumProperty(name="Unit", items=[("kJ/mol", "kJ/mol", ""), ("eV", "eV", "")], default="kJ/mol")
     range_mode: bpy.props.EnumProperty(name="Range", items=[
-        ("AUTO", "Automatic", "Lowest to highest relative energy over all frames and sources"),
-        ("FIXED", "Fixed", "Range set below")], default="AUTO")
-    range_min: bpy.props.FloatProperty(name="Min", default=-50.0)
-    range_max: bpy.props.FloatProperty(name="Max", default=50.0)
+        ("AUTO", "Automatic", "All frames and sources, widened to round numbers"),
+        ("FIXED", "Fixed", "Range set below, in the display unit")], default="AUTO")
+    range_min: bpy.props.FloatProperty(name="Min (display unit)", default=-50.0)
+    range_max: bpy.props.FloatProperty(name="Max (display unit)", default=50.0)
     show_scale: bpy.props.BoolProperty(name="Energy scale", default=True)
-    from_surface: bpy.props.BoolProperty(name="Arrows from atom surface", default=True,
-                                         description="Start arrows on the drawn atom sphere, not at its centre")
-    active: bpy.props.StringProperty(name="Comparison", description="Collection of the comparison to update")
 
 
 class ImportForceComparison(bpy.types.Operator, ImportHelper):
@@ -345,29 +445,43 @@ class ImportForceComparison(bpy.types.Operator, ImportHelper):
     files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
     resolution: bpy.props.IntProperty(name="Atom resolution", default=16, min=4)
     frame_step: bpy.props.IntProperty(name="Frames per step", default=1, min=1,
-                                      description="Blender frames between bundle frames; > 1 interpolates "
-                                                  "(add-on 2.3+), e.g. for a few NEB images or DFT frames")
+                                      description="Timeline frames between bundle frames; > 1 interpolates "
+                                                  "(e.g. for a few NEB images or DFT frames)")
 
     def execute(self, context):
         paths = [os.path.join(self.directory, f.name) for f in self.files] if self.files and self.directory \
             else [self.filepath]
+        st, done = context.scene.fc_settings, 0
         for path in paths:
-            if not os.path.isfile(path):
+            try:
+                meta = fcd.read_metadata(path)
+                bundle = fcd.read_bundle(path)
+            except (OSError, ValueError, KeyError) as exc:
+                self.report({"ERROR"}, f"{os.path.basename(path)}: {exc}")
                 continue
-            bundle = fcd.read_bundle(path)
             name = os.path.splitext(os.path.basename(path))[0]
             coll = bpy.data.collections.new(f"fc_{name}")
-            context.scene.collection.children.link(coll)
-            context.view_layer.active_layer_collection = context.view_layer.layer_collection.children[coll.name]
+            coll[ROLE] = "comparison"
+            coll["fc_tag"] = coll.name                 # stable even if the user renames the collection later
             coll["fc_bundle"] = os.path.abspath(path)
             coll["fc_step"] = self.frame_step
+            coll["fc_sources"] = fcd._encode(meta["sources"])
+            context.scene.collection.children.link(coll)
+            context.view_layer.active_layer_collection = context.view_layer.layer_collection.children[coll.name]
             draw_structure(bundle["frames"], f"fc_structure_{name}", self.resolution, self.frame_step)
             context.scene.frame_start = 0
             context.scene.frame_end = (len(bundle["frames"]) - 1) * self.frame_step
-            context.scene.fc_settings.active = coll.name
-            info = build_overlay(context, coll)
+            st.active = coll
+            st.reference = meta["sources"][0]
+            st.ref_frame = min(st.ref_frame, len(bundle["frames"]) - 1)
+            try:
+                info = build_overlay(context, coll)
+            except ValueError as exc:
+                self.report({"ERROR"}, f"{name}: {exc}")
+                continue
+            done += 1
             self.report({"INFO"}, f"{name}: {len(bundle['frames'])} frames, sources {', '.join(info['sources'])}")
-        return {"FINISHED"}
+        return {"FINISHED"} if done else {"CANCELLED"}
 
 
 class ApplyForceComparison(bpy.types.Operator):
@@ -377,11 +491,15 @@ class ApplyForceComparison(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        coll = bpy.data.collections.get(context.scene.fc_settings.active)
-        if coll is None or "fc_bundle" not in coll:
+        coll = context.scene.fc_settings.active
+        if coll is None:
             self.report({"ERROR"}, "no force comparison selected")
             return {"CANCELLED"}
-        build_overlay(context, coll)
+        try:
+            build_overlay(context, coll)
+        except (ValueError, OSError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -393,14 +511,9 @@ class VIEW3D_PT_force_comparison(bpy.types.Panel):
 
     def draw(self, context):
         st, lay = context.scene.fc_settings, self.layout
-        lay.prop_search(st, "active", bpy.data, "collections")
-        coll = bpy.data.collections.get(st.active)
-        if coll is not None and "fc_bundle" in coll:
-            try:
-                names = fcd.read_bundle(coll["fc_bundle"])["sources"]
-                lay.label(text="Sources: " + ", ".join(f"{i}={n}" for i, n in enumerate(names)))
-            except (OSError, KeyError, ValueError):
-                lay.label(text="bundle file not readable", icon="ERROR")
+        lay.prop(st, "active")
+        if st.active is not None:
+            lay.label(text="Sources: " + ", ".join(_sources(st.active)))
         for p in ("arrow_scale", "from_surface", "mode", "reference", "energy_zero", "ref_frame", "fixed_energy",
                   "unit", "range_mode", "range_min", "range_max", "show_scale"):
             lay.prop(st, p)

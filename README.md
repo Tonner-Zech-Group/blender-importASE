@@ -203,17 +203,29 @@ sources = {"DFT": fcd.from_labelled(dft_frames, correction=d3), "MACE": fcd.eval
 fcd.write_bundle("relay.extxyz", frames, sources, atoms=[3, 7, 12], label="...")
 ```
 
-A bundle is one extended-XYZ file: positions per frame (unwrapped step by step), `forces__<source>` arrays and
-`energy__<source>` values (eV), and the header keys `fc_sources`, `fc_colors`, `fc_atoms`, `fc_label`.
+`labels:` and `array:` sources may hold either the whole trajectory (then `--index` picks the same frames from
+them) or just the selected frames; labelled frames must sit where the trajectory frames are (within 1e-3 A).
+A bundle is one extended-XYZ file: positions per frame (unwrapped step by step with the frames' own
+periodicity), `forces__<source>` arrays and `energy__<source>` values (eV), and the header keys `fc_sources`,
+`fc_colors` (`#rrggbb`), `fc_atoms`, `fc_label`. Source names must not contain spaces, commas, `=`, `:` or quotes.
 
-**2. Import it in Blender.** "Frames per step" > 1 spaces the frames and interpolates between them (add-on 2.3
-and later), useful for a handful of NEB images or DFT frames. The **ASE Forces** tab in the 3D view sidebar then
-changes the arrow scale, arrows from the atom surface or centre, **Forces** (each source) or **Difference** (each
-source minus a reference source), the energy zero (each source at its own reference frame, the reference
-method's value at that frame, or a fixed number), the unit (kJ/mol or eV) and the range (automatic or fixed);
-**Apply** redraws arrows and scale. The scale is parented to the scene camera (one is created if the scene has
-none); a value outside a fixed range sits at the end of the bar. For exact palette colours set Color Management >
-View Transform to "Standard" (the default AgX greys whites and shifts colours); the import does not change
-scene-wide settings.
+**2. Import it in Blender.** "Frames per step" > 1 spaces the frames on the timeline and interpolates linearly
+between them (atoms and arrows alike), useful for a handful of NEB images or DFT frames. The **ASE Forces** tab in
+the 3D view sidebar then sets, for the selected comparison:
+
+- arrow scale (A per eV/A; arrows shorter than 0.05 A are hidden, so use a larger scale for **Difference**),
+  arrows from the atom surface or centre;
+- **Forces** (each source) or **Difference** (each source minus the reference source, which is then not drawn);
+- the energy zero: each source at its own reference frame, every source at the reference method's value at that
+  frame, or a fixed value (eV); the reference frame is a bundle index (timeline frame = index x frames per step);
+- the unit (kJ/mol or eV) and the range: automatic (all frames and sources, widened to round numbers) or fixed (in
+  the display unit).
+
+**Apply** redraws arrows and scale; settings that do not fit the bundle are reported and change nothing. The scale
+is parented to the scene camera (one is created, looking down at the selected atoms, if the scene has none); after
+changing lens, resolution or camera, press Apply again. A marker outside a fixed range turns sideways at the end of
+the bar, and a frame without a finite energy hides it. With several comparisons in a scene only the selected one's
+scale is shown. For exact palette colours set Color Management > View Transform to "Standard" (the default AgX
+greys whites and shifts colours); the import does not change scene-wide settings.
 
 Tests of the data layer run without Blender: `pytest test/test_force_compare_data.py`.

@@ -126,6 +126,8 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
     for i, a in enumerate(shown):
         b = a.copy()
         b.calc = None
+        for key in [k for k in b.arrays if k.startswith("forces__")]:   # frames read back from a bundle
+            del b.arrays[key]
         b.info = {"fc_sources": _encode(names), "fc_colors": _encode(colors), "fc_atoms": _encode(atoms),
                   "fc_label": label or "-", "fc_frame": i}
         for n in names:

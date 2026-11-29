@@ -198,3 +198,45 @@ def test_cli_labels_and_array(tmp_path):
     assert b["sources"] == ["DFT", "MLP"] and b["atoms"] == [0, 2]
     np.testing.assert_allclose(b["forces"][0], src["dft"][1])
     np.testing.assert_allclose(b["energies"][1], src["mlp"][0])
+
+
+def test_rewrite_frames_read_from_a_bundle(tmp_path):
+    frames, src = _frames(), _sources()
+    p1, p2 = tmp_path / "a.extxyz", tmp_path / "b.extxyz"
+    fcd.write_bundle(p1, frames, src, atoms=[0])
+    b = fcd.read_bundle(p1)
+    new = {"only": (b["energies"][1] * 2, b["forces"][1])}
+    fcd.write_bundle(p2, b["frames"], new, atoms=[1, 2])
+    c = fcd.read_bundle(p2)
+    assert c["sources"] == ["only"] and "forces__dft" not in c["frames"][0].arrays
+    np.testing.assert_allclose(c["energies"][0], src["mlp"][0] * 2)
+
+
+def test_cli_index_applies_to_sources_and_checks_positions(tmp_path):
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.io import write
+    spec = importlib.util.spec_from_file_location(
+        "force_bundle", Path(__file__).resolve().parents[1] / "tools" / "force_bundle.py")
+    fb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fb)
+    frames, src = _frames(6), _sources(6)
+    write(tmp_path / "traj.extxyz", frames)
+    lab = []
+    for a, e, f in zip(frames, *src["dft"]):
+        b = a.copy()
+        b.calc = SinglePointCalculator(b, energy=float(e), forces=f)
+        lab.append(b)
+    write(tmp_path / "labels.extxyz", lab)
+    out = tmp_path / "b.extxyz"
+    args = [str(out), "--traj", str(tmp_path / "traj.extxyz"), "--index", "2:5", "--atoms", "0",
+            "--source", f"DFT=labels:{tmp_path / 'labels.extxyz'}"]
+    assert fb.main(args) == 0                                  # full-length labels, the index picks frames 2..4
+    np.testing.assert_allclose(fcd.read_bundle(out)["energies"][0], src["dft"][0][2:5])
+    shifted = [a.copy() for a in lab]
+    for a in shifted:
+        a.positions[0] += 0.1
+    write(tmp_path / "bad.extxyz", shifted)
+    with pytest.raises(SystemExit):
+        fb.main(args[:-1] + [f"DFT=labels:{tmp_path / 'bad.extxyz'}"])
+    with pytest.raises(SystemExit):
+        fb.main(args + ["--source", f"DFT=labels:{tmp_path / 'labels.extxyz'}"])   # duplicate name
