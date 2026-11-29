@@ -107,16 +107,18 @@ def _symmetry_operation(text):
 
 
 def _decode(value, free_variables):
-    """A SHELXL parameter with its fixed / free-variable coding resolved."""
-    magnitude = abs(value)
-    if magnitude <= 5:
+    """A SHELXL parameter x = 10 m + p (|p| < 5) with its fixed / free-variable coding resolved:
+    m = 0 refined, x as given; |m| = 1 fixed at p (SHELXL writes a fixed -0.25 as 9.75);
+    m > 1: p * fv(m); m < -1: p * (fv(-m) - 1). fv(1) is the scale factor, the first FVAR value."""
+    m = int(math.floor(value / 10.0 + 0.5))       # nearest integer, ties away from banker's rounding
+    if m == 0:
         return value
-    m = int((magnitude + 1e-6) // 10)
-    p = magnitude - 10 * m
-    if m == 1:
-        return math.copysign(p, value)
-    fv = free_variables[m - 1] if m - 1 < len(free_variables) else 1.0
-    return p * fv if value > 0 else p * (fv - 1)
+    p = value - 10 * m
+    if abs(m) == 1:
+        return p
+    k = abs(m) - 1
+    fv = free_variables[k] if k < len(free_variables) else 1.0
+    return p * fv if m > 1 else p * (fv - 1)
 
 
 def _element(symbol):
