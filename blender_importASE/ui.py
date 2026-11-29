@@ -93,6 +93,10 @@ def import_ase_molecule(filepath, filename, overwrite=True, add_supercell=True, 
     # When importing molecules from AMS, the resulting atoms do not lie in the unit cell since AMS uses unit cells centered around 0
     cell = atoms.cell
     shift_vector = 0.5 * cell[0] + 0.5 * cell[1] + 0.5 * cell[2]
+    # ellipsoids for a static structure whose file has an anisotropic displacement table; computed BEFORE the
+    # shift below, because atom_adps matches positions against the space-group sites (the tensors themselves do
+    # not depend on a translation)
+    U = None if (animate and trajectory) or not adps else anisotropic_adps(atoms)
     if shift_cell:
         atoms.positions += shift_vector
 
@@ -118,9 +122,6 @@ def import_ase_molecule(filepath, filename, overwrite=True, add_supercell=True, 
             obj,mesh=read_structure(TRAJECTORY[::imageslice],atoms.get_chemical_formula() + '_' + filename.split('.')[0],animate=True,frame_interpolation=frame_interpolation)
         else:
             obj,mesh=read_structure(atoms,atoms.get_chemical_formula() + '_' + filename.split('.')[0],animate=False)
-        # ellipsoids for a static structure whose file has an anisotropic
-        # displacement table; nothing changes for any other file
-        U = None if (animate and trajectory) or not adps else anisotropic_adps(atoms)
         if U is not None:
             store_adps(mesh, U)
         print(f'add hide modifier to GeometryNodes{modifier_chosen}')
