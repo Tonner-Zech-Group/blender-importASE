@@ -180,3 +180,38 @@ contains your own "supports" object) into a single zip for the slicer.
 File -> Export -> "ASE xyz (.xyz)" writes the active nodes-representation
 structure back to a plain xyz file, using the vertex positions (in world
 coordinates, i.e. including any edits) and the stored element numbers.
+
+## Force comparison (models and methods along a trajectory)
+
+File > Import > **ASE force comparison (.extxyz)** plays a frame series (MD trajectory, NEB band, any set of
+frames) and shows, on selected atoms, one force arrow per source (a model or a method, one colour each), plus an
+energy scale at the bottom of the camera view with one marker per source at its relative energy in the current
+frame. Playing the animation shows where and when the sources disagree.
+
+**1. Build a bundle outside Blender** (needs ASE and numpy; `mace-torch` only for MACE sources):
+
+```bash
+python tools/force_bundle.py relay.extxyz --traj md.traj --index 100:200 --atoms 3,7,12 \
+    --source DFT=labels:vasprun.xml --source MACE=mace:model.model --source old=array:preds.npz
+```
+
+or from Python, e.g. to subtract a dispersion correction from DFT first:
+
+```python
+from blender_importASE import force_compare_data as fcd   # or load the file by path outside Blender
+sources = {"DFT": fcd.from_labelled(dft_frames, correction=d3), "MACE": fcd.evaluate(frames, calc)}
+fcd.write_bundle("relay.extxyz", frames, sources, atoms=[3, 7, 12], label="...")
+```
+
+A bundle is one extended-XYZ file: positions per frame (unwrapped step by step), `forces__<source>` arrays and
+`energy__<source>` values (eV), and the header keys `fc_sources`, `fc_colors`, `fc_atoms`, `fc_label`.
+
+**2. Import it in Blender.** "Frames per step" > 1 spaces the frames and interpolates between them (add-on 2.3
+and later), useful for a handful of NEB images or DFT frames. The **ASE Forces** tab in the 3D view sidebar then
+changes the arrow scale, arrows from the atom surface or centre, **Forces** (each source) or **Difference** (each
+source minus a reference source), the energy zero (each source at its own reference frame, the reference
+method's value at that frame, or a fixed number), the unit (kJ/mol or eV) and the range (automatic or fixed);
+**Apply** redraws arrows and scale. The scale is parented to the scene camera (one is created if the scene has
+none); a value outside a fixed range sits at the end of the bar.
+
+Tests of the data layer run without Blender: `pytest test/test_force_compare_data.py`.
