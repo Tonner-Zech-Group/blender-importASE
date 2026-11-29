@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import numpy as np
 
-# Universitaet Leipzig corporate palette first (granat, aquamarin, basalt, karneol), then distinct extras
-PALETTE = ("#B02F2C", "#8AC2D1", "#262A31", "#D8413E", "#E3A33B", "#5B8C5A", "#7E5AA6", "#9A9A9A")
+# Universitaet Leipzig colours granat, aquamarin, basalt first; then distinct extras (karneol is close to granat,
+# so it comes late)
+PALETTE = ("#B02F2C", "#8AC2D1", "#262A31", "#E3A33B", "#5B8C5A", "#7E5AA6", "#D8413E", "#9A9A9A")
 EV_TO_KJMOL = 96.48533212
 
 

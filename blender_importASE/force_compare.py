@@ -29,6 +29,7 @@ HEAD_LENGTH = 0.35      # A
 ATOM_SCALE = 0.66       # display radius = ATOM_SCALE x covalent radius (the atoms_and_bonds default, Socket_2)
 MIN_ARROW = 0.05        # A: shorter arrows are hidden
 TEXT_COLOR = "#262A31"
+PANEL_COLOR = "#F4F4F4"
 
 
 # ── materials and meshes ────────────────────────────────────────────────────────────────────────────────────
@@ -74,6 +75,15 @@ def _cylinder_mesh(name: str, r_base: float, r_top: float, segments: int = 24) -
     bm.free()
     for p in me.polygons:
         p.use_smooth = True
+    return me
+
+
+def _panel_mesh() -> bpy.types.Mesh:
+    """Unit square in the xy plane with its lower-left corner at the origin (faces the camera along +z)."""
+    me = bpy.data.meshes.get("fc_panel_mesh")
+    if me is None:
+        me = bpy.data.meshes.new("fc_panel_mesh")
+        me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
     return me
 
 
@@ -191,9 +201,10 @@ def _scene_camera(scene, center: Vector, radius: float) -> bpy.types.Object:
     cam = bpy.data.objects.new("fc_camera", bpy.data.cameras.new("fc_camera"))
     scene.collection.objects.link(cam)
     direction = Vector((0.0, -1.0, 0.6)).normalized()
-    cam.location = center + direction * max(4.0 * radius, 15.0)
+    cam.location = center + direction * max(5.0 * radius, 18.0)
     cam.rotation_mode = "QUATERNION"
     cam.rotation_quaternion = (-direction).to_track_quat("-Z", "Y")
+    cam.data.shift_y = -0.08          # lift the subject above the energy scale band
     scene.camera = cam
     return cam
 
@@ -236,6 +247,11 @@ def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, scene, zero: str
     row_h = 0.035 * h
     bar_y = y0 + 0.06 * h
     bx0, bx1 = x0 + 0.22 * w, x1 - 0.12 * w
+    panel_top = bar_y + (n_src + 0.8) * row_h
+    panel = _new_object("fc_scale_panel", _panel_mesh(), coll, _material("fc_panel", PANEL_COLOR, emissive=True))
+    panel.parent = cam
+    panel.location = (x0 - 0.05 * w, y0 - 0.05 * h, z - 0.01 * depth)   # just behind, overlapping the frame edges
+    panel.scale = (1.1 * w, panel_top - y0 + 0.05 * h, 1.0)
     bar = _new_object("fc_scale_bar", _cylinder_mesh("fc_scale_bar_mesh", 1.0, 1.0, 8), coll, textmat)
     bar.parent = cam
     bar.rotation_euler = (0.0, np.pi / 2, 0.0)
@@ -246,7 +262,7 @@ def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, scene, zero: str
           (bx0, bar_y - 0.03 * h, z), "CENTER", cam)
     _text("fc_scale_hi", f"{hi:.0f}" if abs(hi - lo) > 5 else f"{hi:.2f}", coll, textmat, size,
           (bx1, bar_y - 0.03 * h, z), "CENTER", cam)
-    if lo < 0.0 < hi:
+    if 0.08 < fcd.scale_position(0.0, lo, hi) < 0.92:      # a zero label close to an end would collide with it
         xz = bx0 + fcd.scale_position(0.0, lo, hi) * (bx1 - bx0)
         _text("fc_scale_zero", "0", coll, textmat, size, (xz, bar_y - 0.03 * h, z), "CENTER", cam)
     _text("fc_scale_unit", unit, coll, textmat, size, (bx1 + 0.02 * w, bar_y, z), "LEFT", cam)
@@ -254,7 +270,11 @@ def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, scene, zero: str
     for s, (src, col) in enumerate(zip(bundle["sources"], bundle["colors"])):
         y = bar_y + (n_src - s) * row_h
         mat = _material(f"fc_label_{src}", col, emissive=True)
-        _text(f"fc_name_{src}", src, coll, mat, size, (x0 + 0.04 * w, y, z), "LEFT", cam)
+        _text(f"fc_name_{src}", src, coll, textmat, size, (x0 + 0.06 * w, y, z), "LEFT", cam)
+        sw = _new_object(f"fc_swatch_{src}", _panel_mesh(), coll, mat)      # colour key left of the name
+        sw.parent = cam
+        sw.location = (x0 + 0.035 * w, y - 0.35 * size, z)
+        sw.scale = (0.7 * size, 0.7 * size, 1.0)
         m = _new_object(f"fc_marker_{src}", marker_me, coll, mat)
         m.parent = cam
         m.rotation_euler = (np.pi / 2, 0.0, 0.0)      # cone axis to -y: the tip points down, towards the bar

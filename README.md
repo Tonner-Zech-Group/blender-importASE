@@ -212,6 +212,8 @@ changes the arrow scale, arrows from the atom surface or centre, **Forces** (eac
 source minus a reference source), the energy zero (each source at its own reference frame, the reference
 method's value at that frame, or a fixed number), the unit (kJ/mol or eV) and the range (automatic or fixed);
 **Apply** redraws arrows and scale. The scale is parented to the scene camera (one is created if the scene has
-none); a value outside a fixed range sits at the end of the bar.
+none); a value outside a fixed range sits at the end of the bar. For exact palette colours set Color Management >
+View Transform to "Standard" (the default AgX greys whites and shifts colours); the import does not change
+scene-wide settings.
 
 Tests of the data layer run without Blender: `pytest test/test_force_compare_data.py`.
