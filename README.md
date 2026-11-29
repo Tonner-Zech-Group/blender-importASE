@@ -224,8 +224,8 @@ the 3D view sidebar then sets, for the selected comparison:
   the display unit);
 - an optional **histogram** in each source's row: over all frames, or over the frames up to the current one
   (grows during playback);
-- the **render frames** (`start-end[:step]` in bundle frames, empty = all): sets the scene's frame range and step;
-  every frame stays on the timeline. A bundle can carry a default (`write_bundle(render_range=...)`,
+- the **render frames** (`start-end[:step]` in bundle frames, empty = all): sets the scene's frame range and step
+  (step 1 renders every timeline frame, interpolated ones included); every frame stays on the timeline. A bundle can carry a default (`write_bundle(render_range=...)`,
   `tools/force_bundle.py --render 10-40:2`).
 
 **Apply** redraws arrows and scale; settings that do not fit the bundle are reported and change nothing. The scale

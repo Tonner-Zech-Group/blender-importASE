@@ -25,6 +25,7 @@ from .node_networks.bond_mat import create_bondmat
 from .node_networks.compat import set_mod_input
 from .node_networks.hide_atoms import hide_atoms
 from .node_networks.nodes_atoms_and_bonds import atoms_and_bonds, read_structure, set_atoms_node_group
+from .node_networks.outline import outline_objects
 from .utils import atomcolors
 
 SHAFT_RADIUS = 0.07     # A
@@ -175,9 +176,10 @@ def _children_with_role(coll: bpy.types.Collection, role: str) -> list:
 
 
 # ── structure ───────────────────────────────────────────────────────────────────────────────────────────────
-def draw_structure(frames, name: str, resolution: int = 16, step: int = 1) -> bpy.types.Object:
+def draw_structure(frames, name: str, resolution: int = 16, step: int = 1, outline: bool = True) -> bpy.types.Object:
     """The add-on's geometry-nodes atoms and bonds, positions keyed so Blender frame n x step = frames[n]. With
-    step > 1 the structure's frame curve is linear, the same interpolation the arrows use."""
+    step > 1 the structure's frame curve is linear, the same interpolation the arrows use. ``outline`` adds the
+    add-on's outline (as its own nodes import does), which keeps white hydrogens visible on a light background."""
     atoms = frames[0]
     atomcolors().setup_materials(atoms, colorbonds=False)
     if len(frames) > 1:
@@ -199,6 +201,8 @@ def draw_structure(frames, name: str, resolution: int = 16, step: int = 1) -> bp
     set_mod_input(mod, "Socket_2", ATOM_SCALE)
     set_mod_input(mod, "Socket_3", 0.1)
     set_mod_input(mod, "Socket_4", resolution)
+    if outline:
+        outline_objects([obj], modifier="GeometryNodes.002")
     return obj
 
 
@@ -417,7 +421,8 @@ def build_overlay(context, coll: bpy.types.Collection) -> dict:
                           st.hist_bins)
     start, end, every = rrange
     context.scene.frame_start, context.scene.frame_end = start * step, end * step
-    context.scene.frame_step = every * step
+    # step 1 renders every timeline frame (interpolated ones included); a larger step every n-th bundle frame
+    context.scene.frame_step = 1 if every == 1 else every * step
     for other in bpy.data.collections:                 # one scale on screen: the active comparison's
         if other.get(ROLE) == "scale":
             mine = other.name in {c.name for c in coll.children}
@@ -494,6 +499,8 @@ class ImportForceComparison(bpy.types.Operator, ImportHelper):
     directory: bpy.props.StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
     files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
     resolution: bpy.props.IntProperty(name="Atom resolution", default=16, min=4)
+    outline: bpy.props.BoolProperty(name="Outline atoms", default=True,
+                                    description="The add-on's outline around atoms and bonds (keeps H visible)")
     frame_step: bpy.props.IntProperty(name="Frames per step", default=1, min=1,
                                       description="Timeline frames between bundle frames; > 1 interpolates "
                                                   "(e.g. for a few NEB images or DFT frames)")
@@ -518,7 +525,8 @@ class ImportForceComparison(bpy.types.Operator, ImportHelper):
             coll["fc_sources"] = fcd._encode(meta["sources"])
             context.scene.collection.children.link(coll)
             context.view_layer.active_layer_collection = context.view_layer.layer_collection.children[coll.name]
-            draw_structure(bundle["frames"], f"fc_structure_{name}", self.resolution, self.frame_step)
+            draw_structure(bundle["frames"], f"fc_structure_{name}", self.resolution, self.frame_step,
+                           self.outline)
             st.active = coll
             st.reference = meta["sources"][0]
             st.ref_frame = min(st.ref_frame, len(bundle["frames"]) - 1)
