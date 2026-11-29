@@ -434,6 +434,9 @@ def density_mesh_supercell(mesh_obj, repeat=(1, 1, 1)):
     return mesh_obj
 
 
+SHELL_NODE_LABEL = 'ase shells'      # marks the compositor nodes shell_compositor makes
+
+
 def shell_compositor(shell_objects, scene=None, structure_on_top=True):
     """Put every shell on its own render pass and composite them by value.
 
@@ -486,18 +489,20 @@ def shell_compositor(shell_objects, scene=None, structure_on_top=True):
         collection['ase_structure'] = (structure_collections[0].name
                                        if structure_collections else '')
 
-    def isolate(view_layer, keep):
-        """Leave only the collections in `keep` of the ones this router
-        owns; everything it does not own is left alone."""
+    def isolate(view_layer, keep, backdrop=False):
+        """Leave only the collections in `keep` of the ones this router owns. Everything else at the scene
+        root (an earlier nest, a floor, the default cube) is shown only in the backdrop pass: in a shell or
+        structure pass it would cover the bands in front of it. Objects linked straight into the scene's
+        master collection cannot be excluded and show in every pass."""
         for child in view_layer.layer_collection.children:
-            if child.collection in shell_collections or \
-                    child.collection in structure_collections:
-                child.exclude = child.collection not in keep
+            owned_here = child.collection in shell_collections or child.collection in structure_collections
+            superseded = 'ase_structure' in child.collection and not owned_here   # a shell of an earlier nest
+            child.exclude = (child.collection not in keep) if owned_here else (superseded or not backdrop)
 
-    def layer_for(name, keep):
+    def layer_for(name, keep, backdrop=False):
         view_layer = scene.view_layers.get(name) or scene.view_layers.new(name)
         view_layer.use = True
-        isolate(view_layer, keep)
+        isolate(view_layer, keep, backdrop)
         return view_layer.name
 
     # the scene's first view layer is what the viewport shows and what you
@@ -521,17 +526,33 @@ def shell_compositor(shell_objects, scene=None, structure_on_top=True):
             if ob.type in {'MESH', 'VOLUME', 'CURVE', 'SURFACE', 'META', 'FONT'}
             and not any(coll in owned for coll in ob.users_collection)]
     if rest:
-        order.insert(0, layer_for(f'{scene.name}_backdrop', []))
+        order.insert(0, layer_for(f'{scene.name}_backdrop', [], backdrop=True))
+    # view layers of an earlier layered import would still render, but the tree below no longer composites
+    # them: switch them off (one layered nest renders per scene; its collections stay, excluded above)
+    stale = [vl for vl in scene.view_layers if vl is not base and vl.name not in order and vl.use]
+    for vl in stale:
+        vl.use = False
+    if stale:
+        print(f'density mesh: switched off {len(stale)} view layer(s) of an earlier layered import: '
+              + ', '.join(vl.name for vl in stale))
 
     # alpha over needs something to composite onto
+    if not scene.render.film_transparent:
+        print('density mesh: Film > Transparent switched on (the shell passes are alpha-overed)')
     scene.render.film_transparent = True
     tree = compositor_tree(scene)
+    foreign = [n for n in tree.nodes if n.label != SHELL_NODE_LABEL
+               and n.bl_idname not in ('CompositorNodeRLayers', 'CompositorNodeComposite', 'NodeGroupOutput')]
+    if foreign:
+        print(f'density mesh: WARNING the compositor tree is rebuilt for the shell passes; {len(foreign)} node(s) '
+              f'of your own are removed: ' + ', '.join(n.name for n in foreign))
     for node in list(tree.nodes):
         tree.nodes.remove(node)
 
     stack = None
     for height, layer_name in enumerate(order):
         render_layer = tree.nodes.new('CompositorNodeRLayers')
+        render_layer.label = SHELL_NODE_LABEL
         render_layer.scene = scene
         render_layer.layer = layer_name
         render_layer.location = (-400, -220 * height)
@@ -539,6 +560,7 @@ def shell_compositor(shell_objects, scene=None, structure_on_top=True):
             stack = render_layer.outputs['Image']
             continue
         over = tree.nodes.new('CompositorNodeAlphaOver')
+        over.label = SHELL_NODE_LABEL
         over.location = (-100, -220 * height + 100)
         background, foreground, factor = alpha_over_sockets(over)
         factor.default_value = 1.0
