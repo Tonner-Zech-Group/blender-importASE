@@ -245,6 +245,9 @@ def density_to_mesh_data(filepath, color_filepath=None, iso_value=0.03,
 
     if color_filepath:
         color_volume, _, _ = read_density_grid(color_filepath)
+        if tuple(repeat) != (1, 1, 1):
+            # same periodic tiling as the density grid, or every vertex beyond the first cell samples outside
+            color_volume = np.tile(color_volume, tuple(int(n) for n in repeat))
         shape_max = np.array(color_volume.shape) - 1
 
         def sample_at(points):
@@ -391,13 +394,27 @@ def density_mesh_supercell(mesh_obj, repeat=(1, 1, 1)):
     if not os.path.exists(path):
         raise FileNotFoundError(f'the density file {path} is gone - re-import it')
 
-    groups = density_to_mesh_data(path, iso_value=level, shells=1,
-                                  per_shell=True, repeat=repeat)
-    verts, faces, colors, _level = groups[0]
     if 'ase_shell_color' in mesh_obj:
+        groups = density_to_mesh_data(path, iso_value=level, shells=1,
+                                      per_shell=True, repeat=repeat)
+        verts, faces, colors, _level = groups[0]
         # one shell of a nest: it is one flat color, the level it stands for
         colors = np.tile([mesh_obj['ase_shell_color']] * 3
                          + [mesh_obj['ase_shell_alpha']], (len(verts), 1))
+    else:
+        # replay every option the mesh was imported with (color file and range, interior sampling, a non-layered
+        # nest), so a supercell keeps its coloring instead of falling back to a plain +/- surface
+        color_file = mesh_obj.get('ase_color_file')
+        if color_file:
+            color_file = bpy.path.abspath(color_file)
+            if not os.path.exists(color_file):
+                raise FileNotFoundError(f'the color file {color_file} is gone - re-import it')
+        verts, faces, colors = density_to_mesh_data(
+            path, color_filepath=color_file or None, iso_value=level,
+            color_min=mesh_obj.get('ase_color_min'), color_max=mesh_obj.get('ase_color_max'),
+            sample_interior=bool(mesh_obj.get('ase_sample_interior', False)),
+            shells=int(mesh_obj.get('ase_shells', 1)), shell_max=mesh_obj.get('ase_shell_max'),
+            shell_spacing=mesh_obj.get('ase_shell_spacing', 'LOG'), repeat=repeat)
 
     old_mesh = mesh_obj.data
     smooth = bool(old_mesh.polygons and old_mesh.polygons[0].use_smooth)
@@ -595,6 +612,12 @@ def import_density_mesh(filepath, filename, color_filepath=None,
         shell_spacing=shell_spacing)
     print(f'density mesh: {len(verts)} verts, {len(faces)} faces'
           + (f', {shells} shells' if shells > 1 else ''))
-    return _isomesh_object(name, verts, faces, colors, shade_smooth, preset,
-                           source={'ase_density_file': filepath,
-                                   'ase_shell_level': float(iso_value)})
+    source = {'ase_density_file': filepath, 'ase_shell_level': float(iso_value),
+              'ase_sample_interior': bool(sample_interior), 'ase_shells': int(shells),
+              'ase_shell_spacing': str(shell_spacing)}
+    # optional values: ID properties cannot hold None, so only set ones are stored
+    for key, value in (('ase_color_file', color_filepath), ('ase_color_min', color_min),
+                       ('ase_color_max', color_max), ('ase_shell_max', shell_max)):
+        if value is not None:
+            source[key] = value if key == 'ase_color_file' else float(value)
+    return _isomesh_object(name, verts, faces, colors, shade_smooth, preset, source=source)
