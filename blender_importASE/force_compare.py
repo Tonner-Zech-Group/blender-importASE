@@ -116,11 +116,19 @@ except ImportError:
 
 
 # ── structure ───────────────────────────────────────────────────────────────────────────────────────────────
-def draw_structure(frames, name: str, resolution: int = 16) -> bpy.types.Object:
-    """The add-on's geometry-nodes atoms and bonds, vertex positions keyed so Blender frame n = frames[n]."""
+def draw_structure(frames, name: str, resolution: int = 16, step: int = 1) -> bpy.types.Object:
+    """The add-on's geometry-nodes atoms and bonds, positions keyed so Blender frame n x step = frames[n]; with
+    step > 1 Blender interpolates between frames (needs the add-on's read_structure with frame_interpolation,
+    version 2.3 and later)."""
     atoms = frames[0]
     atomcolors().setup_materials(atoms, colorbonds=False)
-    obj, _ = read_structure(frames if len(frames) > 1 else atoms, name, animate=len(frames) > 1)
+    if step == 1:
+        obj, _ = read_structure(frames if len(frames) > 1 else atoms, name, animate=len(frames) > 1)
+    else:
+        try:
+            obj, _ = read_structure(frames, name, animate=True, frame_interpolation=step)
+        except TypeError as exc:
+            raise RuntimeError("frames per step > 1 needs blender-importASE 2.3 or later") from exc
     hide_atoms(obj, atoms, modifier="GeometryNodes")
     set_atoms_node_group()
     bondmat = create_bondmat(colorbonds=False, name="_".join(sorted(set(atoms.get_chemical_symbols()))))
@@ -135,7 +143,7 @@ def draw_structure(frames, name: str, resolution: int = 16) -> bpy.types.Object:
 
 # ── arrows ──────────────────────────────────────────────────────────────────────────────────────────────────
 def draw_arrows(bundle: dict, coll: bpy.types.Collection, scale: float, mode: str, ref: int,
-                from_surface: bool = True) -> int:
+                from_surface: bool = True, step: int = 1) -> int:
     """One shaft + head per selected atom and source, keyed per frame. In mode 'diff' the reference is not drawn.
     With ``from_surface`` the tail sits on the drawn atom sphere instead of its centre (the length stays
     force x scale), so the sphere does not hide the arrow. Returns the number of arrows."""
@@ -169,9 +177,9 @@ def draw_arrows(bundle: dict, coll: bpy.types.Collection, scale: float, mode: st
                 head.rotation_quaternion = q
                 head.scale = (1.0, 1.0, head_len) if show else (0.0, 0.0, 0.0)
                 for ob in (shaft, head):
-                    ob.keyframe_insert("location", frame=f)
-                    ob.keyframe_insert("rotation_quaternion", frame=f)
-                    ob.keyframe_insert("scale", frame=f)
+                    ob.keyframe_insert("location", frame=f * step)
+                    ob.keyframe_insert("rotation_quaternion", frame=f * step)
+                    ob.keyframe_insert("scale", frame=f * step)
             n += 1
     return n
 
@@ -212,7 +220,7 @@ def _text(name: str, body: str, coll, mat, size: float, loc: tuple, align: str, 
 
 
 def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, scene, zero: str, ref_frame: int, ref: int,
-                      fixed: float, unit: str, range_mode: str, vmin: float, vmax: float) -> tuple:
+                      fixed: float, unit: str, range_mode: str, vmin: float, vmax: float, step: int = 1) -> tuple:
     """Bar, tick labels, unit, and per source a row with its name and a marker keyed per frame. Returns (lo, hi)."""
     rel = fcd.relative_energies(bundle["energies"], zero, ref_frame, ref, fixed, unit)
     lo, hi = fcd.energy_range(rel, range_mode, vmin, vmax)
@@ -253,7 +261,7 @@ def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, scene, zero: str
         m.scale = (0.012 * h, 0.012 * h, 0.022 * h)
         for f in range(rel.shape[1]):
             m.location = (bx0 + fcd.scale_position(rel[s, f], lo, hi) * (bx1 - bx0), y + 0.011 * h, z)
-            m.keyframe_insert("location", frame=f)
+            m.keyframe_insert("location", frame=f * step)
     return lo, hi
 
 
@@ -268,12 +276,14 @@ def build_overlay(context, coll: bpy.types.Collection) -> dict:
             _remove_collection(old)
     ref = min(st.reference, len(bundle["sources"]) - 1)
     arrows = _child_collection(coll, f"fc_arrows_{coll.name}")
-    n = draw_arrows(bundle, arrows, st.arrow_scale, st.mode.lower(), ref, st.from_surface)
+    step = int(coll.get("fc_step", 1))
+    n = draw_arrows(bundle, arrows, st.arrow_scale, st.mode.lower(), ref, st.from_surface, step)
     lo = hi = None
     if st.show_scale:
         scale = _child_collection(coll, f"fc_scale_{coll.name}")
         lo, hi = draw_energy_scale(bundle, scale, context.scene, st.energy_zero.lower(), st.ref_frame, ref,
-                                   st.fixed_energy, st.unit, st.range_mode.lower(), st.range_min, st.range_max)
+                                   st.fixed_energy, st.unit, st.range_mode.lower(), st.range_min, st.range_max,
+                                   step)
     return {"arrows": n, "range": (lo, hi), "sources": bundle["sources"]}
 
 
@@ -314,6 +324,9 @@ class ImportForceComparison(bpy.types.Operator, ImportHelper):
     directory: bpy.props.StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
     files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
     resolution: bpy.props.IntProperty(name="Atom resolution", default=16, min=4)
+    frame_step: bpy.props.IntProperty(name="Frames per step", default=1, min=1,
+                                      description="Blender frames between bundle frames; > 1 interpolates "
+                                                  "(add-on 2.3+), e.g. for a few NEB images or DFT frames")
 
     def execute(self, context):
         paths = [os.path.join(self.directory, f.name) for f in self.files] if self.files and self.directory \
@@ -327,8 +340,10 @@ class ImportForceComparison(bpy.types.Operator, ImportHelper):
             context.scene.collection.children.link(coll)
             context.view_layer.active_layer_collection = context.view_layer.layer_collection.children[coll.name]
             coll["fc_bundle"] = os.path.abspath(path)
-            draw_structure(bundle["frames"], f"fc_structure_{name}", self.resolution)
-            context.scene.frame_start, context.scene.frame_end = 0, len(bundle["frames"]) - 1
+            coll["fc_step"] = self.frame_step
+            draw_structure(bundle["frames"], f"fc_structure_{name}", self.resolution, self.frame_step)
+            context.scene.frame_start = 0
+            context.scene.frame_end = (len(bundle["frames"]) - 1) * self.frame_step
             context.scene.fc_settings.active = coll.name
             info = build_overlay(context, coll)
             self.report({"INFO"}, f"{name}: {len(bundle['frames'])} frames, sources {', '.join(info['sources'])}")
