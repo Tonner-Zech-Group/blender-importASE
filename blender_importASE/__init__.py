@@ -1161,9 +1161,10 @@ def _register_feature_operators():
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
     # deferred so the addon can load (and show its preferences) when
     # ase is not installed yet - controls imports ase at module level
-    from . import controls, element_colors
+    from . import controls, element_colors, force_compare
     controls.register()
     element_colors.register()
+    force_compare.register()
 
 
 class ASEInstallDependency(bpy.types.Operator):
@@ -1245,6 +1246,11 @@ def unregister():
         element_colors.unregister()
     except Exception:
         print("ASE element colors were not registered, skipping.")
+    try:
+        from . import force_compare
+        force_compare.unregister()
+    except Exception:
+        print("ASE force comparison was not registered, skipping.")
     for cls in (ImportASEMolecule, ImportASEPolyhedra, ImportASEDensityMesh,
                 ImportASECharges, ExportASEXyz, ExportASE3DPrint):
         try:
