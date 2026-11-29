@@ -23,9 +23,10 @@ from .node_networks.hide_atoms import hide_atoms
 from .node_networks.nodes_atoms_and_bonds import atoms_and_bonds, read_structure, set_atoms_node_group
 from .utils import atomcolors
 
-SHAFT_RADIUS = 0.05     # A
-HEAD_RADIUS = 0.14      # A
-HEAD_LENGTH = 0.3       # A
+SHAFT_RADIUS = 0.07     # A
+HEAD_RADIUS = 0.18      # A
+HEAD_LENGTH = 0.35      # A
+ATOM_SCALE = 0.66       # display radius = ATOM_SCALE x covalent radius (the atoms_and_bonds default, Socket_2)
 MIN_ARROW = 0.05        # A: shorter arrows are hidden
 TEXT_COLOR = "#262A31"
 
@@ -133,10 +134,14 @@ def draw_structure(frames, name: str, resolution: int = 16) -> bpy.types.Object:
 
 
 # ── arrows ──────────────────────────────────────────────────────────────────────────────────────────────────
-def draw_arrows(bundle: dict, coll: bpy.types.Collection, scale: float, mode: str, ref: int) -> int:
+def draw_arrows(bundle: dict, coll: bpy.types.Collection, scale: float, mode: str, ref: int,
+                from_surface: bool = True) -> int:
     """One shaft + head per selected atom and source, keyed per frame. In mode 'diff' the reference is not drawn.
-    Returns the number of arrows."""
+    With ``from_surface`` the tail sits on the drawn atom sphere instead of its centre (the length stays
+    force x scale), so the sphere does not hide the arrow. Returns the number of arrows."""
+    from ase.data import covalent_radii
     vec = fcd.arrow_vectors(bundle["forces"], bundle["atoms"], mode, ref)
+    numbers = bundle["frames"][0].get_atomic_numbers()
     shaft_me = _cylinder_mesh("fc_arrow_shaft", SHAFT_RADIUS, SHAFT_RADIUS)
     head_me = _cylinder_mesh("fc_arrow_head", HEAD_RADIUS, 0.0)
     zhat = Vector((0.0, 0.0, 1.0))
@@ -150,10 +155,11 @@ def draw_arrows(bundle: dict, coll: bpy.types.Collection, scale: float, mode: st
             head = _new_object(f"fc_{src}_a{atom}_head", head_me, coll, mat)
             for ob in (shaft, head):
                 ob.rotation_mode = "QUATERNION"
+            r_atom = ATOM_SCALE * covalent_radii[numbers[atom]] if from_surface else 0.0
             for f, frame in enumerate(bundle["frames"]):
-                tail = Vector(frame.positions[atom])
                 v = Vector(vec[s, f, k]) * scale
                 length = v.length
+                tail = Vector(frame.positions[atom]) + (v.normalized() * r_atom if length > 1e-9 else Vector())
                 q = zhat.rotation_difference(v.normalized()) if length > 1e-9 else zhat.rotation_difference(zhat)
                 show = length >= MIN_ARROW
                 head_len = min(HEAD_LENGTH, 0.5 * length) if show else 0.0
@@ -262,7 +268,7 @@ def build_overlay(context, coll: bpy.types.Collection) -> dict:
             _remove_collection(old)
     ref = min(st.reference, len(bundle["sources"]) - 1)
     arrows = _child_collection(coll, f"fc_arrows_{coll.name}")
-    n = draw_arrows(bundle, arrows, st.arrow_scale, st.mode.lower(), ref)
+    n = draw_arrows(bundle, arrows, st.arrow_scale, st.mode.lower(), ref, st.from_surface)
     lo = hi = None
     if st.show_scale:
         scale = _child_collection(coll, f"fc_scale_{coll.name}")
@@ -292,6 +298,8 @@ class FCSettings(bpy.types.PropertyGroup):
     range_min: bpy.props.FloatProperty(name="Min", default=-50.0)
     range_max: bpy.props.FloatProperty(name="Max", default=50.0)
     show_scale: bpy.props.BoolProperty(name="Energy scale", default=True)
+    from_surface: bpy.props.BoolProperty(name="Arrows from atom surface", default=True,
+                                         description="Start arrows on the drawn atom sphere, not at its centre")
     active: bpy.props.StringProperty(name="Comparison", description="Collection of the comparison to update")
 
 
@@ -358,8 +366,8 @@ class VIEW3D_PT_force_comparison(bpy.types.Panel):
                 lay.label(text="Sources: " + ", ".join(f"{i}={n}" for i, n in enumerate(names)))
             except (OSError, KeyError, ValueError):
                 lay.label(text="bundle file not readable", icon="ERROR")
-        for p in ("arrow_scale", "mode", "reference", "energy_zero", "ref_frame", "fixed_energy", "unit",
-                  "range_mode", "range_min", "range_max", "show_scale"):
+        for p in ("arrow_scale", "from_surface", "mode", "reference", "energy_zero", "ref_frame", "fixed_energy",
+                  "unit", "range_mode", "range_min", "range_max", "show_scale"):
             lay.prop(st, p)
         lay.operator(ApplyForceComparison.bl_idname)
 

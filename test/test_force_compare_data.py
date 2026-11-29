@@ -99,3 +99,29 @@ def test_evaluate_with_correction():
     e2, f2 = fcd.evaluate(frames, EMT(), correction=lambda a: (1.0, np.ones((len(a), 3))))
     np.testing.assert_allclose(e2, e - 1.0)
     np.testing.assert_allclose(f2, f - 1.0)
+
+
+def test_cli_labels_and_array(tmp_path):
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.io import write
+    spec = importlib.util.spec_from_file_location(
+        "force_bundle", Path(__file__).resolve().parents[1] / "tools" / "force_bundle.py")
+    fb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fb)
+    frames, src = _frames(4), _sources(4)
+    write(tmp_path / "traj.extxyz", frames)
+    lab = []
+    for a, e, f in zip(frames, *src["dft"]):
+        b = a.copy()
+        b.calc = SinglePointCalculator(b, energy=float(e), forces=f)
+        lab.append(b)
+    write(tmp_path / "labels.extxyz", lab)
+    np.savez(tmp_path / "mlp.npz", energies=src["mlp"][0], forces=src["mlp"][1])
+    out = tmp_path / "b.extxyz"
+    assert fb.main([str(out), "--traj", str(tmp_path / "traj.extxyz"), "--atoms", "0,2",
+                    "--source", f"DFT=labels:{tmp_path / 'labels.extxyz'}",
+                    "--source", f"MLP=array:{tmp_path / 'mlp.npz'}"]) == 0
+    b = fcd.read_bundle(out)
+    assert b["sources"] == ["DFT", "MLP"] and b["atoms"] == [0, 2]
+    np.testing.assert_allclose(b["forces"][0], src["dft"][1])
+    np.testing.assert_allclose(b["energies"][1], src["mlp"][0])
