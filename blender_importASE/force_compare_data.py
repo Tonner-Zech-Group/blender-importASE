@@ -2,15 +2,18 @@
 
 A bundle is one extended-XYZ file. Every frame carries the positions, the cell and, per source (a model or a
 method), the forces of all atoms (array ``forces__<source>``) and the energy (info ``energy__<source>``, eV).
-Header keys in every frame's info: ``fc_sources`` (comma list), ``fc_colors`` (comma list of hex colours),
-``fc_atoms`` (comma list of the atom indices to draw arrows on, 0-based), ``fc_label`` (free text).
+Header keys in every frame's info, each stored as ``"s:" + comma list`` so the extxyz reader keeps them as text
+(it would turn ``T`` into True and ``0,1`` into an array): ``fc_sources``, ``fc_colors`` (``#rrggbb``),
+``fc_atoms`` (0-based indices to draw arrows on); plus ``fc_label`` (free text).
 
 Outside Blender, build a bundle with :func:`write_bundle` (Python) or ``tools/force_bundle.py`` (command line);
-inside Blender, :mod:`blender_importASE.force_compare` reads it with :func:`read_bundle`. The arrow and energy
-logic (:func:`arrow_vectors`, :func:`relative_energies`, :func:`energy_range`) is here so it can be tested
-without Blender.
+inside Blender, :mod:`blender_importASE.force_compare` reads it with :func:`read_bundle`. The arrow, energy and
+orientation logic (:func:`arrow_vectors`, :func:`arrow_rotations`, :func:`relative_energies`,
+:func:`energy_range`, :func:`scale_position`) is here so it can be tested without Blender.
 """
 from __future__ import annotations
+
+import re
 
 import numpy as np
 
@@ -18,18 +21,38 @@ import numpy as np
 # so it comes late)
 PALETTE = ("#B02F2C", "#8AC2D1", "#262A31", "#E3A33B", "#5B8C5A", "#7E5AA6", "#D8413E", "#9A9A9A")
 EV_TO_KJMOL = 96.48533212
+_PREFIX = "s:"
+_HEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
 def _clean_name(name: str) -> str:
-    if not name or any(c in name for c in ", =\"'") or "__" in name:
-        raise ValueError(f"source name {name!r}: no commas, spaces, '=', quotes or double underscores")
+    if not name or any(c in name for c in ", =:\"'") or "__" in name:
+        raise ValueError(f"source name {name!r}: no commas, spaces, '=', ':', quotes or double underscores")
     return name
 
 
-def unwrap(frames, pbc=(True, True, False)):
+def _encode(values) -> str:
+    return _PREFIX + ",".join(str(v) for v in values)
+
+
+def _decode(x, conv=str) -> list:
+    """Inverse of _encode; also accepts what older bundles or the extxyz reader made of a plain comma list
+    (a string, a scalar, an array or a list of strings)."""
+    s = x if isinstance(x, str) else ",".join(str(v) for v in np.atleast_1d(x))
+    if s.startswith(_PREFIX):
+        s = s[len(_PREFIX):]
+    return [conv(v) for v in s.split(",")]
+
+
+_as_list = _decode     # name used by earlier versions
+
+
+def unwrap(frames, pbc=None):
     """Copies of the frames with positions unwrapped step by step (minimum image against the previous frame), so
-    an atom crossing a periodic boundary moves continuously instead of jumping across the cell."""
+    an atom crossing a periodic boundary moves continuously instead of jumping across the cell. ``pbc`` defaults
+    to the first frame's own periodicity."""
     from ase.geometry import find_mic
+    pbc = frames[0].pbc if pbc is None else pbc
     out = [a.copy() for a in frames]
     prev_raw = out[0].positions.copy()
     prev = prev_raw.copy()
@@ -69,14 +92,15 @@ def from_labelled(frames, correction=None):
     return e, f
 
 
-def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=True, pbc=(True, True, False)):
+def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=True, pbc=None):
     """Write a bundle.
 
     frames   list of ase.Atoms (positions are drawn; calculators are ignored)
     sources  dict name -> (energies (n_frames,), forces (n_frames, n_atoms, 3)), in drawing order; the first
              source is the default reference
     atoms    atom indices (0-based) to draw arrows on
-    colors   hex colours per source (default PALETTE in order)
+    colors   ``#rrggbb`` per source (default PALETTE in order)
+    pbc      periodicity for the unwrap (default: the first frame's)
     """
     from ase.io import write
     names = [_clean_name(n) for n in sources]
@@ -86,6 +110,9 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
     colors = list(colors) if colors else [PALETTE[i % len(PALETTE)] for i in range(len(names))]
     if len(colors) != len(names):
         raise ValueError(f"{len(colors)} colours for {len(names)} sources")
+    bad = [c for c in colors if not _HEX.match(c)]
+    if bad:
+        raise ValueError(f"colours must be #rrggbb, got {bad}")
     atoms = [int(i) for i in atoms]
     if not atoms or min(atoms) < 0 or max(atoms) >= n_a:
         raise ValueError(f"atom indices {atoms} outside 0..{n_a - 1}")
@@ -99,8 +126,8 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
     for i, a in enumerate(shown):
         b = a.copy()
         b.calc = None
-        b.info = {"fc_sources": ",".join(names), "fc_colors": ",".join(colors),
-                  "fc_atoms": ",".join(map(str, atoms)), "fc_label": label or "-", "fc_frame": i}
+        b.info = {"fc_sources": _encode(names), "fc_colors": _encode(colors), "fc_atoms": _encode(atoms),
+                  "fc_label": label or "-", "fc_frame": i}
         for n in names:
             e, f = sources[n]
             b.info[f"energy__{n}"] = float(e[i])
@@ -109,22 +136,29 @@ def write_bundle(path, frames, sources, atoms, colors=None, label="", do_unwrap=
     write(str(path), out, format="extxyz")
 
 
-def _as_list(x, conv=str) -> list:
-    """extxyz parses a comma list of numbers into an array (and one number into a scalar): accept every form."""
-    if isinstance(x, str):
-        return [conv(v) for v in x.split(",")]
-    return [conv(v) for v in np.atleast_1d(x)]
+def read_metadata(path) -> dict:
+    """Sources, colours, atoms, label and frame count without building the force arrays (for the UI)."""
+    from ase.io import read
+    first = read(str(path), index=0, format="extxyz")
+    if "fc_sources" not in first.info:
+        raise ValueError(f"{path} is not a force-comparison bundle (no fc_sources)")
+    return {"sources": _decode(first.info["fc_sources"]), "colors": _decode(first.info["fc_colors"]),
+            "atoms": _decode(first.info["fc_atoms"], int), "label": str(first.info.get("fc_label", ""))}
 
 
 def read_bundle(path) -> dict:
     """{'frames', 'sources', 'colors', 'atoms', 'label', 'energies' (n_src, n_frames), 'forces'
-    (n_src, n_frames, n_atoms, 3)} from a bundle file."""
+    (n_src, n_frames, n_atoms, 3)} from a bundle file. Raises ValueError for a file that is not a bundle."""
     from ase.io import read
     frames = read(str(path), index=":", format="extxyz")
     info = frames[0].info
-    names = _as_list(info["fc_sources"])
-    colors = _as_list(info["fc_colors"])
-    sel = _as_list(info["fc_atoms"], int)
+    if "fc_sources" not in info:
+        raise ValueError(f"{path} is not a force-comparison bundle (no fc_sources)")
+    names = _decode(info["fc_sources"])
+    colors = _decode(info["fc_colors"])
+    sel = _decode(info["fc_atoms"], int)
+    if min(sel) < 0 or max(sel) >= len(frames[0]):
+        raise ValueError(f"{path}: atom indices {sel} outside 0..{len(frames[0]) - 1}")
     energies = np.array([[a.info[f"energy__{n}"] for a in frames] for n in names], dtype=float)
     forces = np.array([[a.arrays[f"forces__{n}"] for a in frames] for n in names], dtype=float)
     return {"frames": frames, "sources": names, "colors": colors, "atoms": sel,
@@ -142,12 +176,48 @@ def arrow_vectors(forces, atoms, mode="forces", ref=0):
     raise ValueError(f"mode {mode!r}")
 
 
+def arrow_rotations(vectors, eps=1e-9):
+    """Quaternions (w, x, y, z) turning +z onto each vector of a time series, shape (n_frames, 4).
+
+    Axis-angle from +z (exact also close to -z; exactly along -z it turns about the previous frame's axis), and
+    every quaternion takes the sign closer to the previous one
+    (q and -q are the same rotation, but interpolating between opposite signs swings the arrow around).
+    A zero vector keeps the previous orientation."""
+    v = np.asarray(vectors, dtype=float)
+    out = np.zeros((len(v), 4))
+    prev = np.array([1.0, 0.0, 0.0, 0.0])
+    for i, vec in enumerate(v):
+        n = np.linalg.norm(vec)
+        if not np.isfinite(n) or n < eps:
+            out[i] = prev
+            continue
+        d = vec / n
+        cross = np.array([-d[1], d[0], 0.0])             # z x d
+        s = np.linalg.norm(cross)
+        if s > 1e-12:                                    # axis-angle: exact also close to -z
+            axis = cross / s
+        else:                                            # exactly along +z or -z: keep the previous axis
+            axis = prev[1:] - prev[3] * np.array([0.0, 0.0, 1.0])
+            axis = axis / np.linalg.norm(axis) if np.linalg.norm(axis) > 1e-9 else np.array([1.0, 0.0, 0.0])
+        half = 0.5 * np.arctan2(s, d[2])
+        q = np.array([np.cos(half), *(np.sin(half) * axis)])
+        if np.dot(q, prev) < 0:
+            q = -q
+        out[i] = q
+        prev = q
+    return out
+
+
 def relative_energies(energies, mode="own_frame", ref_frame=0, ref=0, fixed=0.0, unit="kJ/mol"):
     """Energies on the scale, shape (n_src, n_frames), in ``unit`` (kJ/mol or eV).
-    own_frame   each source minus its own energy at ``ref_frame``
+    own_frame   each source minus its own energy at ``ref_frame`` (a bundle frame index)
     ref_method  every source minus the reference source's energy at ``ref_frame`` (one shared zero)
     fixed       every source minus ``fixed`` (eV)"""
     e = np.asarray(energies, dtype=float)
+    if mode in ("own_frame", "ref_method") and not 0 <= ref_frame < e.shape[1]:
+        raise ValueError(f"reference frame {ref_frame} outside 0..{e.shape[1] - 1}")
+    if not 0 <= ref < e.shape[0]:
+        raise ValueError(f"reference source {ref} outside 0..{e.shape[0] - 1}")
     if mode == "own_frame":
         rel = e - e[:, [ref_frame]]
     elif mode == "ref_method":
@@ -160,18 +230,38 @@ def relative_energies(energies, mode="own_frame", ref_frame=0, ref=0, fixed=0.0,
     return rel * factor
 
 
-def energy_range(rel, mode="auto", vmin=None, vmax=None, pad=0.05):
-    """(lo, hi) of the scale: 'auto' spans every source and frame plus ``pad`` of the span on each side;
-    'fixed' uses vmin/vmax as given."""
+def _nice_step(span: float) -> float:
+    raw = span / 5.0
+    mag = 10 ** np.floor(np.log10(raw))
+    for m in (1, 2, 2.5, 5, 10):
+        if m * mag >= raw:
+            return float(m * mag)
+    return float(10 * mag)
+
+
+def energy_range(rel, mode="auto", vmin=None, vmax=None):
+    """(lo, hi) of the scale. 'auto': every finite value of every source and frame, widened to round numbers
+    (multiples of a 1/2/2.5/5 x 10^n step), so the end labels are exact; 'fixed': vmin/vmax as given."""
     if mode == "fixed":
         if vmin is None or vmax is None or not vmax > vmin:
             raise ValueError(f"fixed range needs vmin < vmax, got {vmin}, {vmax}")
         return float(vmin), float(vmax)
-    lo, hi = float(np.nanmin(rel)), float(np.nanmax(rel))
-    span = hi - lo if hi > lo else 1.0
-    return lo - pad * span, hi + pad * span
+    finite = np.asarray(rel, dtype=float)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return -1.0, 1.0
+    lo, hi = float(finite.min()), float(finite.max())
+    if hi - lo < 1e-12:
+        lo, hi = lo - 1.0, hi + 1.0
+    step = _nice_step(hi - lo)
+    return float(np.floor(lo / step) * step), float(np.ceil(hi / step) * step)
 
 
 def scale_position(value, lo, hi):
-    """Fraction 0..1 along the scale, clipped (a value outside a fixed range sits at the end)."""
-    return float(np.clip((value - lo) / (hi - lo), 0.0, 1.0))
+    """(fraction 0..1 along the scale, side) with side -1 below, +1 above a fixed range, 0 inside; a value outside
+    sits at the end and the caller marks it. (None, 0) for a non-finite value (hide the marker)."""
+    if not np.isfinite(value):
+        return None, 0
+    t = (value - lo) / (hi - lo)
+    side = -1 if t < 0 else (1 if t > 1 else 0)
+    return float(np.clip(t, 0.0, 1.0)), side

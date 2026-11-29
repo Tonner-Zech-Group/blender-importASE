@@ -83,13 +83,86 @@ def test_energy_zero_modes():
 
 def test_energy_range_and_position():
     rel = np.array([[0.0, 10.0], [-5.0, 5.0]])
-    lo, hi = fcd.energy_range(rel, "auto", pad=0.0)
-    assert (lo, hi) == (-5.0, 10.0)
+    lo, hi = fcd.energy_range(rel, "auto")
+    assert (lo, hi) == (-5.0, 10.0)                  # span 15 -> step 5: already round
     assert fcd.energy_range(rel, "fixed", vmin=-20, vmax=20) == (-20.0, 20.0)
     with pytest.raises(ValueError):
         fcd.energy_range(rel, "fixed", vmin=1, vmax=1)
-    assert fcd.scale_position(2.5, lo, hi) == pytest.approx(0.5)
-    assert fcd.scale_position(99, lo, hi) == 1.0
+    assert fcd.scale_position(2.5, -5.0, 10.0) == (pytest.approx(0.5), 0)
+    assert fcd.scale_position(99, -5.0, 10.0) == (1.0, 1)
+    assert fcd.scale_position(-99, -5.0, 10.0) == (0.0, -1)
+    assert fcd.scale_position(float("nan"), -5.0, 10.0) == (None, 0)
+
+
+def test_energy_range_round_and_nan():
+    lo, hi = fcd.energy_range(np.array([[-47.3, 1.2, np.nan], [0.0, 5.8, 3.0]]))
+    assert lo <= -47.3 and hi >= 5.8
+    step = fcd._nice_step(5.8 + 47.3)
+    assert lo / step == pytest.approx(round(lo / step)) and hi / step == pytest.approx(round(hi / step))
+    assert fcd.energy_range(np.full((2, 3), np.nan)) == (-1.0, 1.0)
+
+
+def test_reference_bounds():
+    e = np.zeros((2, 3))
+    with pytest.raises(ValueError):
+        fcd.relative_energies(e, "own_frame", ref_frame=3)
+    with pytest.raises(ValueError):
+        fcd.relative_energies(e, "ref_method", ref_frame=0, ref=2)
+
+
+def test_names_and_colors_survive_extxyz(tmp_path):
+    frames = _frames(1)
+    f = np.zeros((1, 3, 3))
+    src = {"T": (np.array([1.0]), f), "1e5": (np.array([2.0]), f + 1)}
+    p = tmp_path / "b.extxyz"
+    fcd.write_bundle(p, frames, src, atoms=[1], colors=["#002233", "#B02F2C"])
+    b = fcd.read_bundle(p)
+    assert b["sources"] == ["T", "1e5"] and b["colors"] == ["#002233", "#B02F2C"] and b["atoms"] == [1]
+    np.testing.assert_allclose(b["energies"][:, 0], [1.0, 2.0])
+    with pytest.raises(ValueError):
+        fcd.write_bundle(p, frames, {"a:b": src["T"]}, atoms=[0])
+    with pytest.raises(ValueError):
+        fcd.write_bundle(p, frames, {"a": src["T"]}, atoms=[0], colors=["002233"])
+    with pytest.raises(ValueError):
+        fcd.read_metadata(tmp_path / "plain.extxyz") if not (tmp_path / "plain.extxyz").write_text(
+            "1\nProperties=species:S:1:pos:R:3\nH 0 0 0\n") else fcd.read_metadata(tmp_path / "plain.extxyz")
+
+
+def test_old_comma_format_still_reads():
+    assert fcd._decode("dft,mlp") == ["dft", "mlp"]
+    assert fcd._decode(np.array([0, 1]), int) == [0, 1]
+    assert fcd._decode(3, int) == [3]
+    assert fcd._decode("s:0,2", int) == [0, 2]
+
+
+def test_unwrap_bulk_and_many_steps():
+    a = Atoms("H", positions=[[1, 1, 4.9]], cell=[5, 5, 5], pbc=True)
+    b = Atoms("H", positions=[[1, 1, 0.1]], cell=[5, 5, 5], pbc=True)
+    assert fcd.unwrap([a, b])[1].positions[0, 2] == pytest.approx(5.1)      # z unwrapped: frames are 3D periodic
+    frames = [Atoms("H", positions=[[(1.5 * i) % 5.0, 1, 1]], cell=[5, 5, 10], pbc=[True, True, False])
+              for i in range(10)]
+    assert fcd.unwrap(frames)[-1].positions[0, 0] == pytest.approx(13.5)
+
+
+def _rotate(q, v):
+    w, x, y, z = q
+    u = np.array([x, y, z])
+    return v + 2 * np.cross(u, np.cross(u, v) + w * v)
+
+
+def test_arrow_rotations():
+    rng = np.random.default_rng(3)
+    vecs = rng.normal(size=(50, 3))
+    vecs[10] = [0, 0, -2.0]                     # exactly anti-parallel to +z
+    vecs[11] = [1e-4, 0, -1.0]                  # nearly anti-parallel
+    vecs[20] = 0.0                              # zero vector: keeps the previous orientation
+    q = fcd.arrow_rotations(vecs)
+    for i, v in enumerate(vecs):
+        if np.linalg.norm(v) == 0:
+            np.testing.assert_allclose(q[i], q[i - 1])
+            continue
+        np.testing.assert_allclose(_rotate(q[i], np.array([0, 0, 1.0])), v / np.linalg.norm(v), atol=1e-6)
+    assert all(np.dot(q[i], q[i - 1]) >= 0 for i in range(1, len(q)))      # no sign flips
 
 
 def test_evaluate_with_correction():
