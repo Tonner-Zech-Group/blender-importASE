@@ -221,13 +221,13 @@ def import_ase_molecule(filepath, filename, overwrite=True, add_supercell=True, 
             
         if representation == 'nodes':
             outline_objects([obj],modifier='GeometryNodes'+modifier_chosen)
-    if representation == 'nodes' and U is not None:
-        # last on the stack: sweep the ADP ring curves past the outline
-        add_adp_rings(obj)
         if representation == 'VDW':
             outline_objects(list_of_atoms,modifier='GeometryNodes'+modifier_chosen)
             modifier_counter += 1
             modifier_chosen=f'.00{modifier_counter}'
+    if representation == 'nodes' and U is not None:
+        # last on the stack: sweep the ADP ring curves past the outline
+        add_adp_rings(obj)
 
     if add_supercell:
         if representation == '3D_print':
