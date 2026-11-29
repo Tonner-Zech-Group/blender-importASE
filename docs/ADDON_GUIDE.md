@@ -2,7 +2,7 @@
 
 This is a Blender add-on for importing atomistic structures (via [ASE](https://wiki.fysik.dtu.dk/ase/)) and turning them into publication-quality renders: molecules, crystals, coordination polyhedra, electron-density isosurfaces (volume or mesh), partial-charge colorings, and 3D-printable models. This document is the reference for driving it — both from the Blender GUI and from Python scripts. Everything the GUI does calls the same functions you can call directly, so scripting and clicking are interchangeable.
 
-- **Package:** `blender_importASE/` (add-on version 2.5.0, min Blender 4.4; tested on 4.4, 5.1 and 5.2).
+- **Package:** `blender_importASE/` (add-on version 2.6.0, min Blender 4.4; tested on 4.4, 5.1 and 5.2).
 - **Dependencies:** `ase`, plus `scipy` (polyhedra), `scikit-image` (density-as-mesh), `scm.plams` (AMS TAPE41 volumes), `openvdb`/`pyopenvdb` (volumetric density) — none installed automatically; each has its own "Install" button in the add-on preferences. See [§8](#8-dependencies).
 
 ---
@@ -55,9 +55,9 @@ import_ase_molecule(filepath, filename, overwrite=True, add_supercell=True,
     resolution=32, colorbonds=False, long_bonds=False, color=0.2, scale=1,
     unit_cell=False, representation="Balls'n'Sticks", read_density=True,
     shift_cell=False, imageslice=1, frame_interpolation=1, animate=True,
-    outline=True, **kwargs)
+    outline=True, adps=True, adp_probability=0.5, hydrogen_adps=False, **kwargs)
 ```
-Reads via `ase.io.read(index=':')` (VASP CHGCAR-family via `read_vasp_density`), builds a collection named `<formula>_<stem>`, dispatches by `representation`, optionally draws the unit cell and reads the density volume.
+Reads via `ase.io.read(index=':')` (VASP CHGCAR-family via `read_vasp_density`, SHELX `.res` / `.ins` via `shelx.read_shelx`; CIFs keep their atom-site tags), builds a collection named `<formula>_<stem>`, dispatches by `representation`, optionally draws the unit cell and reads the density volume. With the nodes representation, a static structure whose file has anisotropic displacement parameters gets thermal ellipsoids by default (`adps`; see [Polyhedra](#polyhedra--polyhedraimport_polyhedra) for how they are read and drawn).
 
 **`representation` values:**
 - `"nodes"` *(default in the GUI, recommended)* — the whole structure lives in one geometry-node modifier stack on a single-vertex mesh. Fastest, supports animated trajectories and the live control tables ([§6](#6-live-controls-the-ase-n-panel)). **Use this unless you specifically need real mesh geometry.**
@@ -89,9 +89,14 @@ import_polyhedra(filepath, filename, expand_cutoff=1.2, trim_cutoff=1.0,
     poly_cutoff=1.1, min_neighbors=4, include_hydrogen=False, resolution=16,
     colorbonds=True, bond_distance=0.66, bond_radius=0.1, outline=False,
     single_element_corners=True, complete_molecules=True, bond_cutoff=1.3,
-    cell_margin=0.0, all_images=True, framework_shells=1, unit_cell=False, **kwargs)
+    cell_margin=0.0, all_images=True, framework_shells=1, unit_cell=False,
+    adps=True, adp_probability=0.5, hydrogen_adps=False, **kwargs)
 ```
-Builds a coordination polyhedron (convex hull, `scipy.spatial.ConvexHull`) around every atom with ≥`min_neighbors` neighbors within `poly_cutoff`×covalent radius. Produces the atoms/bonds structure object **plus** a separate `<name>_faces` mesh carrying `atom_color`/`element` attributes and the `'polyhedra material'` — a Principled BSDF (roughness 0.6, IOR 1.45, alpha 0.3) and a Glass BSDF (multiscatter GGX, roughness 0, IOR 1.5) mixed half and half, both tinted by `atom_color`: the principled half carries the color and the transparency, the glass half the refraction and the bright edges. It is only built when the material does not already have that glass half, so an older one is rebuilt and tweaks to a current one survive a re-import. Outline (when on) goes on the atoms/bonds only, never the faces. `unit_cell=True` draws the cell (skipped when the file has no 3d cell).
+Builds a coordination polyhedron (convex hull, `scipy.spatial.ConvexHull`) around every atom with ≥`min_neighbors` neighbors within `poly_cutoff`×covalent radius. Produces the atoms/bonds structure object **plus** a separate `<name>_faces` mesh carrying `atom_color`/`element` attributes and the `'polyhedra material'` — a Principled BSDF (roughness 0.6, IOR 1.45, alpha 0.3) and a Glass BSDF (multiscatter GGX, roughness 0, IOR 1.5) mixed half and half, both tinted by `atom_color`: the principled half carries the color and the transparency, the glass half the refraction and the bright edges. It is only built when the material does not already have that glass half, so an older one is rebuilt and tweaks to a current one survive a re-import. Outline (when on) goes on the atoms/bonds only, never the faces. `unit_cell=True` draws the cell (skipped when the file has no 3d cell). The structure object carries the same modifier stack as the nodes representation — `hide atoms` (per-element `cutoff_<El>` toggles), `supercell` (periodic input only; built from the file's cell), atoms_and_bonds, outline. The faces object gets a `supercell` modifier with the same node group, every input driven by the structure's, so the polyhedra repeat along with the atoms; its Merge by Distance also collapses polyhedra that coincide across the cell boundary.
+
+**SHELX files.** `.res` / `.ins` files are read by `shelx.read_shelx` (ASE has no reader for them) — in this importer and in `import_ase_molecule`, both through `adp.read_atoms` — with or without ADPs: CELL, LATT (inversion from its sign, centering from its magnitude), SYMM, SFAC (short and long form), FVAR and the atom lines — continuation lines, fixed (`10+p`) and free-variable (`10m+p`, `-(10m+p)`) parameters decoded as SHELXL does, riding hydrogens (`Uiso` between −5 and −0.5) as that multiple of the previous non-hydrogen atom's U_eq. Everything after END (the Q peaks of a `.res`) is skipped. The sites are expanded through `ase.spacegroup.crystal` like a CIF and stored with CIF-style atom-site tags, so the ADP code below is shared.
+
+**Thermal ellipsoids** (`adps=True`, the "ADPs" checkbox, **on by default** here and in `import_ase_molecule` with the nodes representation). They are drawn only when the file carries an anisotropic displacement table (`adp.anisotropic_adps`: a CIF `_atom_site_aniso_*` loop or anisotropic SHELX atoms); any other file — no CIF/SHELX, or isotropic values only — imports exactly as without the option. Trajectories and the non-nodes representations are left alone. `adp.py` reads the displacement parameters ASE keeps with `read(..., store_tags=True)`: `_atom_site_aniso_U_ij`, `B_ij` or `beta_ij` matched to the sites by label, and `_atom_site_U_iso_or_equiv` / `B_iso_or_equiv` for sites without an anisotropic entry (e.g. riding hydrogens, which become spheres of that size — hydrogens get no special treatment). Each site tensor goes to Cartesian coordinates (`U_cart = A·N·U_cif·N·Aᵀ`, `N = diag(|a*|,|b*|,|c*|)`), and every atom ASE generates from the site gets it rotated by the space-group operation that generated it (`R·U·Rᵀ`, `R = A·W·A⁻¹`). The principal axes are stored per vertex as `adp_rotation` (quaternion), `adp_axes` (RMS displacements, Å) and `adp_valid` (False without data or for a non-positive-definite tensor — those atoms keep their normal sphere). The atoms_and_bonds tree gets three modifier inputs: `adps` (ellipsoids ↔ normal spheres), `hydrogen_adps` (the "hydrogen ADPs" checkbox, off by default; off keeps hydrogens as the usual small spheres without rings — riding hydrogens only carry a U_iso, which at 50 % draws them larger than the atoms they sit on) and `adp_scale` (semi-axis = `adp_scale`·RMS; set from `adp_probability` at import, `√χ²₃(p)` = 1.538 for 50 %). The three principal-axis rings leave that tree as **curves**, pass the outline unshelled (the outline only offsets the mesh component), and are swept into tubes by a last `adp_rings` modifier (`ring_radius`, `profile_resolution`, `ring_material`) with the `'adp_rings'` material — a black Emission shader.
 
 **How the structure is extended past the cell** (`build_polyhedra_atoms`). With
 `complete_molecules=True` (default), `select_complete_molecules` grows every molecule **shell by
@@ -144,14 +149,75 @@ nothing to complete.
 ```python
 import_density_mesh(filepath, filename, color_filepath=None, iso_value=0.03,
     shade_smooth=True, preset='DEFAULT', import_atoms=True, color_min=None,
-    color_max=None, sample_interior=False, outline=True, **kwargs)
+    color_max=None, sample_interior=False, outline=True, shells=1,
+    shell_max=None, shell_spacing='LOG', **kwargs)
 ```
 Runs marching cubes on the ±`iso_value` levels (`ValueError` if the iso is outside the data range). If `color_filepath` is given, samples that second density onto the surface into a `density_color` vertex attribute; `sample_interior=True` takes the strongest value along the surface normal through the whole volume rather than at the surface point. `color_min==color_max` (default 0) auto-normalizes.
+
+**Isovalue shells** (`shells > 1`) import a *nest* of isosurfaces instead of one — a density
+colored by its own value. `shell_levels()` spreads the levels from `iso_value` inwards to
+`shell_max` (default: half the largest value in the data), **geometrically** by default, since a
+density falls off exponentially and linear steps bunch every shell against the outer surface;
+`shell_spacing='LINEAR'` gives equal steps.
+
+**Order.** The bands read by value — the highest-valued shell on top, the weakest outermost —
+because the shells nest and the camera sees the far wall of each. Two *separate* lobes can still
+overlap the other way round, a weak band of one in front of a strong band of another, and no shader
+can fix that: the ordering happens per ray.
+
+`layered=True` ("layer shells by value") does fix it, by compositing instead of shading.
+`shell_compositor()` gives every shell its own collection and its own **view layer**, the structure
+collection **a pass of its own**, and builds a compositor tree that alpha-overs them in this order,
+bottom to top:
+
+```
+rest of the scene  →  weakest shell … strongest shell  →  structure
+```
+
+so a stronger value lands on top wherever the two sit in space, and the atoms and bonds sit over the
+contour bands the way such a map is normally drawn. The structure is excluded from the shell passes
+so it cannot occlude the bands it is drawn over, and from the backdrop pass so it is not drawn
+twice; whatever else is in the scene gets a `<scene>_backdrop` pass at the bottom, added only if
+there is anything left over to draw. The scene's *first* view layer is not used for any of this: it
+keeps showing everything, so the viewport still shows the structure after a layered import, and is
+taken out of the render (`use = False`) instead of being emptied.
+`film_transparent` is switched on, since the layers have to be alpha-overed. Costs one render pass
+per shell plus one for the structure, and the importer returns the list of shell objects (weakest
+first) instead of a single object.
+
+**Seeing the inside** is the compositor's job, not the shader's: with every shell alone on its own
+render pass, no shell can occlude another, so the shells need no transparency and no culling —
+which is why the material is four flat nodes. `layered` is therefore **on by default** for a nest;
+turned off, the shells are opaque surfaces in one pass and the outermost hides the rest.
+
+Marching cubes winds its triangles by the gradient, which points the other way for the negative
+lobe, so `density_to_mesh_data` measures the winding itself, and marching cubes winds its triangles by the
+(the cross product against the surface's own centroid, the way Blender reads it, not the gradient
+normals skimage returns) and flips the faces where needed, so every shell faces outwards.
+
+Each shell writes the same number into both channels of its vertices' `density_color`: **how strong
+it is**, 0 for the outermost level and 1 for the innermost. The color channel drives the ramp, so
+the nest reads as a color map; the alpha channel drives `SHELL_ALPHA` (0.85 → 1.0) for a little
+depth cueing — the narrow range is enough because the culling above, not transparency, is what
+reveals the nest. A lobe's **sign is no longer in the color** (both signs use the same scale); it is
+in where the lobe is. For a signed density (an MO, a deformation density) 0.5 is the weakest level and the
+two signs run out to the ends of the ramp from there; for a one-sign density the levels use the
+whole ramp. A nest switches to the `'SHELLS'` preset automatically, because the other ramps are
+opaque — pass `preset` explicitly to override. `shells=1` is unchanged in every respect, alpha
+included.
 
 **`preset`** picks the color-ramp material:
 - `'DEFAULT'` → `'density_mesh material'`, red (0.0) → white (0.5) → blue (1.0)
 - `'ELSTAT'` → `'elstat_potential material'`, blue → white → red
 - `'LED'` → `'LED material'`, red (0.8) → green (0.9) → blue (1.0)
+- `'SHELLS'` → `'density_jet material'`, the whole shader in four nodes: attribute → ramp →
+  **Emission** → output. The ramp is an **HSV sweep** from blue at 0.1 to red at 1.0 with hue
+  interpolation `FAR`, which walks the long way round the circle — blue, cyan, green, yellow, red,
+  matplotlib's jet without spelling out every stop (`NEAR` would take the short arc, blue straight
+  through magenta). Keyed to how strong each shell is, so the innermost, largest isovalue is red
+  and the outermost blue. Emission rather than a Principled BSDF because a contour map is a color
+  map, not a lit surface: every band keeps the color the map says it is from any angle and under
+  any lighting
 
 To make the isosurface semi-transparent, set the material's Principled BSDF `Alpha` after import:
 ```python
@@ -336,6 +402,20 @@ obj.update_tag()
 - an **Element colors** box: one swatch per element of the structure (see below),
 - a **3D printing** box with **Rebuild 3D-print supports** (`ase.rebuild_supports`) when the collection holds real element meshes,
 - one box per sibling density/geometry modifier.
+
+**Supercell (everything)** (`ase.global_supercell`) repeats the whole structure to one count:
+the atoms and bonds through their `supercell` node group (live sockets), the density **volumes** by
+tiling their grid (`density_supercell`), and the isosurface **meshes** by recomputing them on a
+tiled grid (`density_mesh_supercell`). The last one matters: a repeated *copy* of an isosurface
+mesh would still be closed off at the cell face it was generated in, so the surface has to be
+marched again over the tiled grid — the object, its material, its collection and its render layer
+stay as they are, only the mesh data is swapped, so a shell keeps its place in the compositor. Each
+isosurface remembers the file and the level it came from (`ase_density_file`, `ase_shell_level`) for
+exactly that. Layered shells are found too, although they no longer sit in the structure's
+collection: a view layer can only exclude a collection of the scene's own, so `shell_compositor()`
+moves each shell to a collection at the scene root and stamps it with `ase_structure` (the name of
+the collection it came from), which is how the button finds its way back to them. The button's repeats and offsets default to whatever the structure's own supercell
+modifier is set to, and the panel says how many of each part it will touch.
 
 **Custom bonds** (`ase.add_dotted_bond`, `dotted_bond.add_bond`) draw a bond between two atoms that the distance-based search does not - a partial bond in a transition state, a hydrogen bond, and so on. Select exactly two atoms (vertices) and click *Add custom bond*; the `bond type` dropdown in the redo panel picks the style:
 
