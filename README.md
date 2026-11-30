@@ -180,3 +180,68 @@ contains your own "supports" object) into a single zip for the slicer.
 File -> Export -> "ASE xyz (.xyz)" writes the active nodes-representation
 structure back to a plain xyz file, using the vertex positions (in world
 coordinates, i.e. including any edits) and the stored element numbers.
+
+## Force comparison (models and methods along a trajectory)
+
+File > Import > **ASE force comparison (.extxyz)** plays a frame series (MD trajectory, NEB band, any set of
+frames) and shows, on selected atoms, one force arrow per source (a model or a method, one colour each), plus an
+energy scale at the bottom of the camera view with one marker per source at its relative energy in the current
+frame. Playing the animation shows where and when the sources disagree.
+
+**1. Build a bundle outside Blender** (needs ASE and numpy; `mace-torch` only for MACE sources):
+
+```bash
+python tools/force_bundle.py relay.extxyz --traj md.traj --index 100:200 --atoms 3,7,12 \
+    --source DFT=labels:vasprun.xml --source MACE=mace:model.model --source old=array:preds.npz
+```
+
+or from Python, e.g. to subtract a dispersion correction from DFT first:
+
+```python
+from blender_importASE import force_compare_data as fcd   # or load the file by path outside Blender
+sources = {"DFT": fcd.from_labelled(dft_frames, correction=d3), "MACE": fcd.evaluate(frames, calc)}
+fcd.write_bundle("relay.extxyz", frames, sources, atoms=[3, 7, 12], label="...")
+```
+
+`labels:` and `array:` sources may hold either the whole trajectory (then `--index` picks the same frames from
+them) or just the selected frames; labelled frames must sit where the trajectory frames are (within 1e-3 A).
+A bundle is one extended-XYZ file: positions per frame (unwrapped step by step with the frames' own
+periodicity), `forces__<source>` arrays and `energy__<source>` values (eV), and the header keys `fc_sources`,
+`fc_colors` (`#rrggbb`), `fc_atoms`, `fc_label`. Source names must not contain spaces, commas, `=`, `:` or quotes.
+
+**2. Import it in Blender.** "Frames per step" > 1 spaces the frames on the timeline and interpolates linearly
+between them (atoms and arrows alike), useful for a handful of NEB images or DFT frames. The **ASE Forces** tab in
+the 3D view sidebar then sets, for the selected comparison:
+
+- arrow scale (A per eV/A) for **Forces** and a separate difference scale for **Difference** (arrows shorter
+  than 0.05 A are hidden); a **difference gain** (Forces mode: every arrow becomes reference + gain x (source -
+  reference), so small disagreements show while the arrows stay near the true force); a **length exponent**
+  (length = scale x |F|^exponent; below 1 compresses long arrows); arrows from the atom surface or centre;
+- **Forces** (each source) or **Difference** (each source minus the reference source, which is then not drawn);
+- the energy zero: each source at its own reference frame, every source at the reference method's value at that
+  frame, or a fixed value (eV); the reference frame is a bundle index (timeline frame = index x frames per step);
+- the unit (kJ/mol or eV) and the range: automatic (all frames and sources, widened to round numbers) or fixed (in
+  the display unit);
+- an optional **histogram** in each source's row: over all frames, or over the frames up to the current one
+  (grows during playback);
+- the arrow look: **shading** flat (emission: the source colour whatever the lighting, the default), toon, or
+  shaded like the atoms; **outlined** with the atoms' outline (default on);
+- **arrows on top** (render, default off): arrows and energy scale go on a view layer of their own, composited over
+  the structure, so no atom hides an arrow. It switches Film > Transparent on and, in Blender 5, gives the scene a
+  compositing tree of its own while on (your tree and the Film setting come back when it is switched off; Blender 4
+  rebuilds the scene's single tree); the first view layer keeps showing everything in the viewport and is taken out
+  of the render;
+- the **render frames** (`start-end[:step]` in bundle frames, empty = all): sets the scene's frame range and step
+  (step 1 renders every timeline frame, interpolated ones included); every frame stays on the timeline. A bundle can carry a default (`write_bundle(render_range=...)`,
+  `tools/force_bundle.py --render 10-40:2`).
+
+**Apply** redraws arrows and scale; settings that do not fit the bundle are reported and change nothing. The scale
+is parented to the scene camera (one is created, looking down at the selected atoms, if the scene has none); after
+changing lens, resolution or camera, press Apply again. A marker outside a fixed range turns sideways at the end of
+the bar, and a frame without a finite energy hides it. With several comparisons in a scene only the selected one's
+scale is shown. For exact palette colours set Color Management > View Transform to "Standard" (the default AgX
+greys whites and shifts colours); the import does not change scene-wide settings (except Arrows on top, above).
+The import adds no lamp: light the scene yourself, or start from the group's startup file, which lights through its
+world. The energy panel is white with a thin separator line, made for a white background.
+
+Tests of the data layer run without Blender: `pytest test/test_force_compare_data.py`.
