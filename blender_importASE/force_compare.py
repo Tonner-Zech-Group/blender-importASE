@@ -11,6 +11,12 @@ bundle without re-importing the structure.
 Animation: each arrow is an empty at the atom (location and rotation keyed, linear) with a shaft and a head as
 children (length keyed), so with frames per step > 1 the arrows interpolate together with the atoms; the
 structure's own frame curve is made linear for the same reason. Keys are written in bulk, not one call per key.
+
+Look (defaults after Hendrik Weiske's review, 2026-11-30): arrows in a flat colour (emission, a markup style
+independent of the lighting; toon or shaded on request) with the same outline as the atoms; a white energy panel
+with a thin separator line. Optionally the arrows and the energy scale render on their own view layer, composited
+over the structure, so no atom hides an arrow. Lighting is the scene's: the group's startup file lights through
+its world and needs no lamp.
 """
 from __future__ import annotations
 
@@ -22,10 +28,10 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import force_compare_data as fcd
 from .node_networks.bond_mat import create_bondmat
-from .node_networks.compat import set_mod_input
+from .node_networks.compat import alpha_over_sockets, compositor_output, compositor_tree, set_mod_input
 from .node_networks.hide_atoms import hide_atoms
 from .node_networks.nodes_atoms_and_bonds import atoms_and_bonds, read_structure, set_atoms_node_group
-from .node_networks.outline import outline_objects
+from .node_networks.outline import outline_objects, outline_setup
 from .utils import atomcolors
 
 SHAFT_RADIUS = 0.07     # A
@@ -35,8 +41,11 @@ ATOM_SCALE = 0.66       # display radius = ATOM_SCALE x covalent radius (atoms_a
 MIN_ARROW = 0.05        # A: shorter arrows are hidden
 NAME_MAX = 14           # legend names longer than this are cut
 TEXT_COLOR = "#262A31"
-PANEL_COLOR = "#F4F4F4"
-ROLE = "fc_role"        # custom property marking the collections this module owns: comparison, arrows, scale
+PANEL_COLOR = "#FFFFFF"
+SEPARATOR_COLOR = "#9AA0A8"   # thin line between the scene and the energy panel
+ROLE = "fc_role"        # custom property marking the collections this module owns: comparison, structure,
+#                         arrows, scale
+LAYER_LABEL = "fc_layer"  # compositor nodes of the arrows-on-top layering
 
 
 # ── keys, materials, meshes ─────────────────────────────────────────────────────────────────────────────────
@@ -106,6 +115,31 @@ def _material(name: str, hexcol: str, emissive: bool) -> bpy.types.Material:
     nt.links.new(sh.outputs[0], out.inputs["Surface"])
     mat.diffuse_color = _rgba(hexcol)
     return mat
+
+
+def _arrow_material(name: str, hexcol: str, shading: str) -> bpy.types.Material:
+    """'flat': emission, the colour as given whatever the lighting; 'toon': toon shader; 'shaded': principled."""
+    if shading != "toon":
+        return _material(name, hexcol, emissive=shading == "flat")
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    sh = nt.nodes.new("ShaderNodeBsdfToon")
+    sh.inputs["Color"].default_value = _rgba(hexcol)
+    nt.links.new(sh.outputs[0], nt.nodes.new("ShaderNodeOutputMaterial").inputs["Surface"])
+    mat.diffuse_color = _rgba(hexcol)
+    return mat
+
+
+def _add_outline(objects) -> None:
+    """The add-on's outline (the atoms' node group) as a modifier on each object, through the data API: the
+    arrows share their meshes, so no material slot is appended (the group sets the outline material itself)."""
+    node, mat, ident = outline_setup()
+    for ob in objects:
+        mod = ob.modifiers.new("fc_outline", "NODES")
+        mod.node_group = node
+        set_mod_input(mod, ident, mat)
 
 
 def _cylinder_mesh(name: str, r_base: float, r_top: float, segments: int = 24) -> bpy.types.Mesh:
@@ -208,12 +242,14 @@ def draw_structure(frames, name: str, resolution: int = 16, step: int = 1, outli
 
 # ── arrows ──────────────────────────────────────────────────────────────────────────────────────────────────
 def draw_arrows(bundle: dict, coll: bpy.types.Collection, tag: str, scale: float, mode: str, ref: int,
-                from_surface: bool = True, step: int = 1, gain: float = 1.0, exponent: float = 1.0) -> int:
+                from_surface: bool = True, step: int = 1, gain: float = 1.0, exponent: float = 1.0,
+                shading: str = "flat", outline: bool = True) -> int:
     """Per selected atom and source an empty at the atom (location and rotation keyed, linear, quaternion sign
     continuous) with a shaft and a head (length keyed). The tail sits on the drawn atom sphere when
     ``from_surface``; the length is scale x |vector|^exponent (``gain`` magnifies each source's difference to
     the reference in mode 'forces'); arrows shorter than MIN_ARROW are hidden. In mode 'diff' the reference is not
-    drawn. Returns the number of arrows."""
+    drawn. ``shading`` 'flat', 'toon' or 'shaded' (`_arrow_material`); ``outline`` adds the atoms' outline.
+    Returns the number of arrows."""
     from ase.data import covalent_radii
     vec = fcd.arrow_vectors(bundle["forces"], bundle["atoms"], mode, ref, gain if mode == "forces" else 1.0)
     vec = fcd.scale_vectors(vec, scale, exponent)
@@ -226,7 +262,7 @@ def draw_arrows(bundle: dict, coll: bpy.types.Collection, tag: str, scale: float
     for s, (src, col) in enumerate(zip(bundle["sources"], bundle["colors"])):
         if mode == "diff" and s == ref:
             continue
-        mat = _material(f"fc_{tag}_arrow_{src}", col, emissive=False)
+        mat = _arrow_material(f"fc_{tag}_arrow_{src}", col, shading)
         for k, atom in enumerate(bundle["atoms"]):
             v = vec[s, :, k]
             length = np.linalg.norm(v, axis=1)
@@ -242,6 +278,8 @@ def draw_arrows(bundle: dict, coll: bpy.types.Collection, tag: str, scale: float
             pivot.rotation_mode = "QUATERNION"
             shaft = _new_object(f"{base}_shaft", shaft_me, coll, mat, parent=pivot)
             tip = _new_object(f"{base}_head", head_me, coll, mat, parent=pivot)
+            if outline:
+                _add_outline((shaft, tip))
             shaft.location = (0.0, 0.0, r_atom)
             for i in range(3):
                 write_keys(pivot, "location", i, frames, positions[:, atom, i])
@@ -327,6 +365,10 @@ def draw_energy_scale(bundle: dict, coll: bpy.types.Collection, tag: str, scene,
                         parent=cam)
     panel.location = (x0 - 0.05 * w, y0 - 0.05 * h, z - 0.005 * depth)   # just behind, past the frame edges
     panel.scale = (1.1 * w, bar_y + (n_src + 0.8) * row_h - y0 + 0.05 * h, 1.0)
+    line = _new_object(f"fc_{tag}_scale_separator", _panel_mesh(), coll,
+                       _material("fc_separator", SEPARATOR_COLOR, True), parent=cam)
+    line.location = (panel.location.x, panel.location.y + panel.scale.y - 0.0015 * h, z - 0.003 * depth)
+    line.scale = (panel.scale.x, 0.0015 * h, 1.0)
     bar = _new_object(f"fc_{tag}_scale_bar", _cylinder_mesh("fc_scale_bar_mesh", 1.0, 1.0, 8), coll, textmat,
                       parent=cam)
     bar.rotation_euler = (0.0, np.pi / 2, 0.0)
@@ -414,7 +456,7 @@ def build_overlay(context, coll: bpy.types.Collection) -> dict:
     arrows = _child_collection(coll, f"fc_arrows_{tag}", "arrows")
     diff = st.mode == "DIFF"
     n = draw_arrows(bundle, arrows, tag, st.diff_scale if diff else st.arrow_scale, st.mode.lower(), ref,
-                    st.from_surface, step, st.gain, st.exponent)
+                    st.from_surface, step, st.gain, st.exponent, st.arrow_shading.lower(), st.arrow_outline)
     if st.show_scale:
         scale = _child_collection(coll, f"fc_scale_{tag}", "scale")
         draw_energy_scale(bundle, scale, tag, context.scene, rel, lo, hi, st.unit, step, st.histogram.lower(),
@@ -427,7 +469,106 @@ def build_overlay(context, coll: bpy.types.Collection) -> dict:
         if other.get(ROLE) == "scale":
             mine = other.name in {c.name for c in coll.children}
             other.hide_viewport = other.hide_render = not mine
+    layer_on_top(context.scene, coll, st.arrows_on_top)
     return {"arrows": n, "range": (lo, hi) if st.show_scale else None, "sources": bundle["sources"]}
+
+
+def _walk(layer_collection):
+    for child in layer_collection.children:
+        yield child
+        yield from _walk(child)
+
+
+def _contains(coll: bpy.types.Collection, targets: list) -> bool:
+    return coll in targets or any(_contains(c, targets) for c in coll.children)
+
+
+def _structure_collection(coll: bpy.types.Collection) -> bpy.types.Collection:
+    """The comparison's structure in a child collection of its own (created on first use, moving the objects
+    an import put straight into the comparison), so a view layer can leave it out."""
+    kids = _children_with_role(coll, "structure")
+    sub = kids[0] if kids else _child_collection(coll, f"fc_structure_{coll.get('fc_tag', coll.name)}", "structure")
+    for ob in list(coll.objects):
+        sub.objects.link(ob)
+        coll.objects.unlink(ob)
+    return sub
+
+
+def layer_on_top(scene, coll: bpy.types.Collection, on: bool) -> None:
+    """``on``: render the comparison's arrows and energy scale on a view layer of their own and alpha-over it onto
+    a layer with everything else, so no atom hides an arrow. Film > Transparent is switched on. Blender 5: the
+    scene gets a compositing tree of its own while this is on, and its own tree back when it is switched off;
+    Blender 4 has one tree per scene, which is rebuilt (with a warning if it held other nodes). The first view
+    layer keeps showing everything in the viewport and is taken out of the render. ``off``: undo all that."""
+    names = (f"{scene.name}_fc_scene", f"{scene.name}_fc_overlay")
+    base = scene.view_layers[0]
+    legacy = hasattr(scene, "node_tree")                          # Blender 4: Scene.node_tree
+    if not on:
+        if not any(scene.view_layers.get(n) is not None and scene.view_layers[n].use for n in names):
+            return
+        for n in names:
+            if scene.view_layers.get(n) is not None:
+                scene.view_layers[n].use = False
+        base.use = True
+        scene.render.film_transparent = bool(scene.get("fc_prev_film_transparent", scene.render.film_transparent))
+        if legacy:
+            tree = scene.node_tree
+            for node in [n for n in tree.nodes if n.label == LAYER_LABEL]:
+                tree.nodes.remove(node)
+            if not tree.nodes:
+                scene.use_nodes = False
+        else:
+            scene.compositing_node_group = bpy.data.node_groups.get(scene.get("fc_prev_compositor", ""))
+        return
+    _structure_collection(coll)
+    top = [c for c in coll.children if c.get(ROLE) in ("arrows", "scale")]
+    layers = []
+    for n in names:
+        vl = scene.view_layers.get(n) or scene.view_layers.new(n)
+        vl.use = True
+        layers.append(vl)
+    for lc in _walk(layers[0].layer_collection):                 # everything but this comparison's overlay
+        lc.exclude = lc.collection in top
+    for lc in _walk(layers[1].layer_collection):                 # only the overlay (and the collections above it)
+        lc.exclude = not _contains(lc.collection, top)
+    loose = [ob.name for ob in scene.collection.objects if ob.type in {"MESH", "CURVE", "FONT", "VOLUME"}]
+    if loose:
+        print("force comparison: objects straight in the scene collection render on both layers: " + ", ".join(loose))
+    if base.use:                                                 # first switch-on: remember what to restore
+        scene["fc_prev_film_transparent"] = scene.render.film_transparent
+    base.use = False
+    scene.render.film_transparent = True
+    if legacy:
+        tree = compositor_tree(scene)
+        foreign = [n.name for n in tree.nodes if n.label != LAYER_LABEL
+                   and n.bl_idname not in ("CompositorNodeRLayers", "CompositorNodeComposite")]
+        if foreign:
+            print("force comparison: WARNING the compositor tree is rebuilt for the arrow layer; removed: "
+                  + ", ".join(foreign))
+    else:
+        prev = scene.compositing_node_group
+        if prev is not None and prev.get(ROLE) != "layers":
+            scene["fc_prev_compositor"] = prev.name
+            prev.use_fake_user = True                            # kept while unassigned
+        name = f"fc_layers_{scene.name}"
+        tree = bpy.data.node_groups.get(name) or bpy.data.node_groups.new(name, "CompositorNodeTree")
+        tree[ROLE] = "layers"
+        scene.compositing_node_group = tree
+    for node in list(tree.nodes):
+        tree.nodes.remove(node)
+    below, above = (tree.nodes.new("CompositorNodeRLayers") for _ in range(2))
+    over = tree.nodes.new("CompositorNodeAlphaOver")
+    for node, vl, y in ((below, layers[0], 0), (above, layers[1], -300)):
+        node.scene, node.layer, node.location = scene, vl.name, (-400, y)
+    background, foreground, factor = alpha_over_sockets(over)
+    factor.default_value = 1.0
+    tree.links.new(below.outputs["Image"], background)
+    tree.links.new(above.outputs["Image"], foreground)
+    output, image_socket = compositor_output(tree)
+    output.location = (200, 0)
+    tree.links.new(over.outputs["Image"], image_socket)
+    for node in tree.nodes:
+        node.label = LAYER_LABEL
 
 
 _ENUM_CACHE: list = []
@@ -458,6 +599,16 @@ class FCSettings(bpy.types.PropertyGroup):
                                                   "so short ones stay visible (1 = linear)")
     from_surface: bpy.props.BoolProperty(name="Arrows from atom surface", default=True,
                                          description="Start arrows on the drawn atom sphere, not at its centre")
+    arrow_shading: bpy.props.EnumProperty(name="Arrow shading", items=[
+        ("FLAT", "Flat", "Emission: the source colour whatever the lighting (markup style)"),
+        ("TOON", "Toon", "Toon shader: flat bands of light and shade"),
+        ("SHADED", "Shaded", "Principled shader, lit like the atoms")], default="FLAT")
+    arrow_outline: bpy.props.BoolProperty(name="Outline arrows", default=True,
+                                          description="The atoms' outline around shafts and heads")
+    arrows_on_top: bpy.props.BoolProperty(name="Arrows on top (render)", default=False,
+                                          description="Render arrows and energy scale on their own view layer, "
+                                                      "composited over the structure, so no atom hides an arrow. "
+                                                      "Switches Film > Transparent on and rebuilds the compositor")
     mode: bpy.props.EnumProperty(name="Arrows", items=[
         ("FORCES", "Forces", "Each source's own force"),
         ("DIFF", "Difference", "Each source minus the reference source (reference not drawn)")], default="FORCES")
@@ -572,7 +723,8 @@ class VIEW3D_PT_force_comparison(bpy.types.Panel):
         lay.prop(st, "active")
         if st.active is not None:
             lay.label(text="Sources: " + ", ".join(_sources(st.active)))
-        for p in ("arrow_scale", "diff_scale", "gain", "exponent", "from_surface", "mode", "reference",
+        for p in ("arrow_scale", "diff_scale", "gain", "exponent", "from_surface", "arrow_shading",
+                  "arrow_outline", "arrows_on_top", "mode", "reference",
                   "energy_zero", "ref_frame", "fixed_energy", "unit", "range_mode", "range_min", "range_max",
                   "show_scale", "histogram", "hist_bins", "render_range"):
             lay.prop(st, p)

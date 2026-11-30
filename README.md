@@ -224,6 +224,13 @@ the 3D view sidebar then sets, for the selected comparison:
   the display unit);
 - an optional **histogram** in each source's row: over all frames, or over the frames up to the current one
   (grows during playback);
+- the arrow look: **shading** flat (emission: the source colour whatever the lighting, the default), toon, or
+  shaded like the atoms; **outlined** with the atoms' outline (default on);
+- **arrows on top** (render, default off): arrows and energy scale go on a view layer of their own, composited over
+  the structure, so no atom hides an arrow. It switches Film > Transparent on and, in Blender 5, gives the scene a
+  compositing tree of its own while on (your tree and the Film setting come back when it is switched off; Blender 4
+  rebuilds the scene's single tree); the first view layer keeps showing everything in the viewport and is taken out
+  of the render;
 - the **render frames** (`start-end[:step]` in bundle frames, empty = all): sets the scene's frame range and step
   (step 1 renders every timeline frame, interpolated ones included); every frame stays on the timeline. A bundle can carry a default (`write_bundle(render_range=...)`,
   `tools/force_bundle.py --render 10-40:2`).
@@ -233,6 +240,8 @@ is parented to the scene camera (one is created, looking down at the selected at
 changing lens, resolution or camera, press Apply again. A marker outside a fixed range turns sideways at the end of
 the bar, and a frame without a finite energy hides it. With several comparisons in a scene only the selected one's
 scale is shown. For exact palette colours set Color Management > View Transform to "Standard" (the default AgX
-greys whites and shifts colours); the import does not change scene-wide settings.
+greys whites and shifts colours); the import does not change scene-wide settings (except Arrows on top, above).
+The import adds no lamp: light the scene yourself, or start from the group's startup file, which lights through its
+world. The energy panel is white with a thin separator line, made for a white background.
 
 Tests of the data layer run without Blender: `pytest test/test_force_compare_data.py`.

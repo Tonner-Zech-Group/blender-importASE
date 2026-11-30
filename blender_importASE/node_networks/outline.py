@@ -267,26 +267,7 @@ def outline_color_node_group(mat):
 
 
 def outline_objects(list_of_objects,modifier='GeometryNodes'):
-    if 'outline_color' not in bpy.data.materials:
-        mat = bpy.data.materials.new(name = "outline_color")
-    else:
-        mat = bpy.data.materials["outline_color"]
-    mat.use_nodes = True
-    #outline_color =   # ruff unhappy
-    outline_color_node_group(mat)
-    
-    if 'outline' in bpy.data.node_groups:
-        node = bpy.data.node_groups["outline"]
-        # check if it is the current version otherwise rename and create new
-        desc = node.description
-        if desc != __version__:
-            node.name = "outline_old"
-            node = outline_node_group(mat=mat)
-    else:
-        node = outline_node_group(mat=mat)
-    # Always ensure the material socket is set correctly
-    node.interface.items_tree["Outline-Mat"].default_value = mat
-    mat_identifier = node.interface.items_tree["Outline-Mat"].identifier
+    node, mat, mat_identifier = outline_setup()
 
     bpy.ops.object.select_all(action='DESELECT')
 
@@ -309,5 +290,32 @@ def outline_objects(list_of_objects,modifier='GeometryNodes'):
         
     if len(list_of_objects) > 1:
         bpy.ops.object.make_links_data(type='MODIFIERS')
+
+
+def outline_setup():
+    """The outline node group and its material, created or updated to this version:
+    (node group, material, identifier of the group's material input)."""
+    if 'outline_color' not in bpy.data.materials:
+        mat = bpy.data.materials.new(name = "outline_color")
+    else:
+        mat = bpy.data.materials["outline_color"]
+    mat.use_nodes = True
+    #outline_color =   # ruff unhappy
+    outline_color_node_group(mat)
+    
+    if 'outline' in bpy.data.node_groups:
+        node = bpy.data.node_groups["outline"]
+        # check if it is the current version otherwise rename and create new
+        desc = node.description
+        if desc != __version__:
+            node.name = "outline_old"
+            node = outline_node_group(mat=mat)
+    else:
+        node = outline_node_group(mat=mat)
+    # Always ensure the material socket is set correctly
+    node.interface.items_tree["Outline-Mat"].default_value = mat
+    mat_identifier = node.interface.items_tree["Outline-Mat"].identifier
+
+    return node, mat, mat_identifier
 
         
